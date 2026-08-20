@@ -7,7 +7,7 @@ help: ## Print this help message
 .PHONY: fmt
 fmt: ## Run formatters
 	go tool goimports -w .
-	go tool modernize -fix ./...
+	go fix ./...
 
 .PHONY: vet
 vet: fmt ## Run formatters and linters

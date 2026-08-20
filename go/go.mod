@@ -2,10 +2,7 @@ module github.com/DavidNix/safeagent/go
 
 go 1.26.6
 
-tool (
-	golang.org/x/tools/cmd/goimports
-	golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize
-)
+tool golang.org/x/tools/cmd/goimports
 
 require (
 	github.com/stretchr/testify v1.11.1
