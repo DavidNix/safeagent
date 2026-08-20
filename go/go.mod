@@ -1,6 +1,6 @@
 module github.com/DavidNix/safeagent/go
 
-go 1.26.4
+go 1.26.6
 
 tool (
 	golang.org/x/tools/cmd/goimports
