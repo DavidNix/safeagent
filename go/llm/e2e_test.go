@@ -15,8 +15,8 @@ import (
 const (
 	openRouterAPIKeyEnv              = "OPENROUTER_API_KEY"
 	openRouterE2EModel               = "qwen/qwen3.6-35b-a3b"
-	vllmBaseURLEnv                   = "VLLM_BASE_URL"
-	vllmEmbeddingBaseURLEnv          = "VLLM_EMBEDDING_BASE_URL"
+	aiBaseURLEnv                     = "AI_BASE_URL"
+	aiEmbeddingBaseURLEnv            = "AI_EMBEDDING_BASE_URL"
 	e2eTimeout                       = 2 * time.Minute
 	e2eMaxCompletionTokens           = 32
 	e2eReasoningTokenBudget          = 256
@@ -48,59 +48,56 @@ func requireE2EEnv(t *testing.T, name string) string {
 }
 
 func newOpenRouterE2EClient(apiKey, baseURL string) *llm.Client {
-	cfg := llm.OpenRouterConfig{
-		APIKey:    apiKey,
-		ChatModel: openRouterE2EModel,
-		SiteURL:   "https://github.com/DavidNix/safeagent",
-		AppTitle:  "SafeAgent E2E",
+	options := []llm.Option{
+		llm.WithAPIKey(apiKey),
+		llm.WithHeaders(map[string]string{
+			"HTTP-Referer": "https://github.com/DavidNix/safeagent",
+			"X-Title":      "SafeAgent E2E",
+		}),
+		llm.WithReasoningDialect(llm.ReasoningOpenRouter),
 	}
 	if baseURL != "" {
-		cfg.BaseURL = baseURL
+		options = append(options, llm.WithBaseURL(baseURL))
 	}
-	return llm.NewOpenRouter(cfg)
+	return llm.NewClient(openRouterE2EModel, options...)
 }
 
 func newOpenRouterReasoningE2EClient(apiKey, baseURL string) *llm.Client {
-	cfg := llm.OpenRouterConfig{
-		APIKey:    apiKey,
-		ChatModel: openRouterE2EModel,
-		SiteURL:   "https://github.com/DavidNix/safeagent",
-		AppTitle:  "SafeAgent E2E",
-	}
-	if baseURL != "" {
-		cfg.BaseURL = baseURL
-	}
-	return llm.NewOpenRouter(cfg)
+	return newOpenRouterE2EClient(apiKey, baseURL)
 }
 
-func newVLLME2EClient(t *testing.T, ctx context.Context, baseURL string) *llm.Client {
+func newLocalE2EClient(t *testing.T, ctx context.Context, baseURL string) *llm.Client {
 	t.Helper()
-	model := requireFirstVLLME2EModel(t, ctx, baseURL)
+	model := requireFirstLocalE2EModel(t, ctx, baseURL)
 
-	return llm.NewVLLM(llm.VLLMConfig{
-		ChatBaseURL: baseURL,
-		ChatModel:   model,
-	})
+	return llm.NewClient(model,
+		llm.WithBaseURL(baseURL),
+		llm.WithAPIKey("local"),
+		llm.WithReasoningDialect(llm.ReasoningSGLang),
+		llm.WithReasoningEffort("none"),
+	)
 }
 
-func newVLLMReasoningE2EClient(t *testing.T, ctx context.Context, baseURL string) *llm.Client {
+func newLocalReasoningE2EClient(t *testing.T, ctx context.Context, baseURL string) *llm.Client {
 	t.Helper()
-	model := requireFirstVLLME2EModel(t, ctx, baseURL)
+	model := requireFirstLocalE2EModel(t, ctx, baseURL)
 
-	return llm.NewVLLM(llm.VLLMConfig{
-		ChatBaseURL: baseURL,
-		ChatModel:   model,
-	})
+	return llm.NewClient(model,
+		llm.WithBaseURL(baseURL),
+		llm.WithAPIKey("local"),
+		llm.WithReasoningDialect(llm.ReasoningSGLang),
+		llm.WithReasoningEffort("high"),
+	)
 }
 
-func requireFirstVLLME2EModel(t *testing.T, ctx context.Context, baseURL string) string {
+func requireFirstLocalE2EModel(t *testing.T, ctx context.Context, baseURL string) string {
 	t.Helper()
-	modelsClient := llm.NewVLLM(llm.VLLMConfig{ChatBaseURL: baseURL})
+	modelsClient := llm.NewClient("ignored", llm.WithBaseURL(baseURL))
 	models, err := modelsClient.Models(ctx)
 	require.NoError(t, err)
-	require.NotEmpty(t, models.Data, "vLLM models response returned no models")
+	require.NotEmpty(t, models.Data, "local models response returned no models")
 	model := strings.TrimSpace(models.Data[0].ID)
-	require.NotEmpty(t, model, "first vLLM model ID is empty")
+	require.NotEmpty(t, model, "first local model ID is empty")
 	return model
 }
 

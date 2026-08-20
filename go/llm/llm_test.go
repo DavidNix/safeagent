@@ -59,37 +59,37 @@ func TestClient_Complete(t *testing.T) {
 		runLLMStructuredOutputE2E(t, ctx, client, "SAFEAGENT_LLM_OPENROUTER_STRUCTURED_E2E")
 	})
 
-	t.Run("e2e vllm client", func(t *testing.T) {
+	t.Run("e2e local client", func(t *testing.T) {
 		skipE2EInShortMode(t)
-		baseURL := requireE2EEnv(t, vllmBaseURLEnv)
+		baseURL := requireE2EEnv(t, aiBaseURLEnv)
 		ctx, cancel := e2eContext(t)
 		defer cancel()
 
-		client := newVLLME2EClient(t, ctx, baseURL)
+		client := newLocalE2EClient(t, ctx, baseURL)
 
-		runLLME2ECompletion(t, ctx, client, "SAFEAGENT_LLM_VLLM_E2E")
+		runLLME2ECompletion(t, ctx, client, "SAFEAGENT_LLM_LOCAL_E2E")
 	})
 
-	t.Run("e2e vllm reasoning", func(t *testing.T) {
+	t.Run("e2e local reasoning", func(t *testing.T) {
 		skipE2EInShortMode(t)
-		baseURL := requireE2EEnv(t, vllmBaseURLEnv)
+		baseURL := requireE2EEnv(t, aiBaseURLEnv)
 		ctx, cancel := e2eContext(t)
 		defer cancel()
 
-		client := newVLLMReasoningE2EClient(t, ctx, baseURL)
+		client := newLocalReasoningE2EClient(t, ctx, baseURL)
 
-		runLLMReasoningE2ECompletion(t, ctx, client, "SAFEAGENT_LLM_VLLM_REASONING_E2E")
+		runLLMReasoningE2ECompletion(t, ctx, client, "SAFEAGENT_LLM_LOCAL_REASONING_E2E")
 	})
 
-	t.Run("e2e vllm structured output", func(t *testing.T) {
+	t.Run("e2e local structured output", func(t *testing.T) {
 		skipE2EInShortMode(t)
-		baseURL := requireE2EEnv(t, vllmBaseURLEnv)
+		baseURL := requireE2EEnv(t, aiBaseURLEnv)
 		ctx, cancel := e2eContext(t)
 		defer cancel()
 
-		client := newVLLME2EClient(t, ctx, baseURL)
+		client := newLocalE2EClient(t, ctx, baseURL)
 
-		runLLMStructuredOutputE2E(t, ctx, client, "SAFEAGENT_LLM_VLLM_STRUCTURED_E2E")
+		runLLMStructuredOutputE2E(t, ctx, client, "SAFEAGENT_LLM_LOCAL_STRUCTURED_E2E")
 	})
 
 	t.Run("happy path sends chat completion request and decodes api response", func(t *testing.T) {
@@ -215,7 +215,7 @@ func TestClient_Complete(t *testing.T) {
 		require.Equal(t, int32(0), hits.Load())
 	})
 
-	t.Run("provider constructors apply openrouter and vllm configuration", func(t *testing.T) {
+	t.Run("provider option recipes apply openrouter and vllm configuration", func(t *testing.T) {
 		primaryRequest := &capturedRequest{}
 		primaryServer := chatCompletionServer(t, http.StatusServiceUnavailable, "", primaryRequest, nil)
 		t.Cleanup(primaryServer.Close)
@@ -224,33 +224,36 @@ func TestClient_Complete(t *testing.T) {
 		fallbackServer := chatCompletionServer(t, http.StatusOK, `{"fallback":true}`, fallbackRequest, nil)
 		t.Cleanup(fallbackServer.Close)
 
-		primary := llm.NewVLLM(llm.VLLMConfig{
-			ProviderID:  "vllm-primary",
-			ChatBaseURL: primaryServer.URL,
-			ChatModel:   "vllm-chat",
-			ExtraFields: map[string]any{
+		primary := llm.NewClient("vllm-chat",
+			llm.WithProviderID("vllm-primary"),
+			llm.WithAPIKey("local"),
+			llm.WithBaseURL(primaryServer.URL),
+			llm.WithReasoningDialect(llm.ReasoningVLLM),
+			llm.WithExtraFields(map[string]any{
 				"reasoning":                            map[string]any{"effort": "none"},
 				"reasoning_effort":                     "none",
 				"thinking_token_budget":                1,
 				"chat_template_kwargs.test_value":      "preserved",
 				"chat_template_kwargs.enable_thinking": false,
-			},
-		})
-		fallback := llm.NewOpenRouter(llm.OpenRouterConfig{
-			ProviderID:               "openrouter-fallback",
-			APIKey:                   "openrouter-key",
-			BaseURL:                  fallbackServer.URL,
-			ChatModel:                "openrouter-chat",
-			SiteURL:                  "https://safeagent.example",
-			AppTitle:                 "SafeAgent",
-			RequireZeroDataRetention: true,
-			Headers:                  map[string]string{"X-OpenRouter-Test": "yes"},
-			QueryParams:              map[string]string{"route": "openrouter"},
-			ExtraFields: map[string]any{
+			}),
+		)
+		fallback := llm.NewClient("openrouter-chat",
+			llm.WithProviderID("openrouter-fallback"),
+			llm.WithAPIKey("openrouter-key"),
+			llm.WithBaseURL(fallbackServer.URL),
+			llm.WithHeaders(map[string]string{
+				"HTTP-Referer":      "https://safeagent.example",
+				"X-Title":           "SafeAgent",
+				"X-OpenRouter-Test": "yes",
+			}),
+			llm.WithQueryParams(map[string]string{"route": "openrouter"}),
+			llm.WithExtraFields(map[string]any{
+				"provider":         map[string]any{"zdr": true},
 				"reasoning":        map[string]any{"effort": "none", "exclude": true},
 				"reasoning_effort": "high",
-			},
-		})
+			}),
+			llm.WithReasoningDialect(llm.ReasoningOpenRouter),
+		)
 		events := make(chan llm.FailoverEvent, 1)
 		breaker := llm.NewCircuitBreakerWithConfig(llm.BreakerConfig{
 			OnFailover: func(_ context.Context, event llm.FailoverEvent) {
@@ -295,7 +298,110 @@ func TestClient_Complete(t *testing.T) {
 		require.Equal(t, "openrouter-fallback", event.ToProvider)
 	})
 
-	t.Run("provider retry configs recover from transient errors", func(t *testing.T) {
+	t.Run("reasoning options translate per dialect", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			opts     []llm.Option
+			budget   int
+			wantBody string
+		}{
+			{
+				name:     "openrouter budget",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningOpenRouter)},
+				budget:   128,
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning":{"max_tokens":128}}`,
+			},
+			{
+				name:     "openrouter budget disabled",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningOpenRouter)},
+				budget:   0,
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning":{"effort":"none"}}`,
+			},
+			{
+				name:     "openrouter effort beats budget",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningOpenRouter), llm.WithReasoningEffort("high")},
+				budget:   128,
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning":{"effort":"high"}}`,
+			},
+			{
+				name:     "openrouter effort none",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningOpenRouter), llm.WithReasoningEffort("none")},
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning":{"effort":"none"}}`,
+			},
+			{
+				name:     "vllm budget",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningVLLM)},
+				budget:   128,
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"thinking_token_budget":128,"chat_template_kwargs":{"enable_thinking":true}}`,
+			},
+			{
+				name:     "vllm budget disabled",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningVLLM)},
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":false}}`,
+			},
+			{
+				name:     "vllm effort beats budget",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningVLLM), llm.WithReasoningEffort("high")},
+				budget:   128,
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":true}}`,
+			},
+			{
+				name:     "vllm effort none disables thinking",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningVLLM), llm.WithReasoningEffort("none")},
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":false}}`,
+			},
+			{
+				name:     "sglang effort beats budget",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningSGLang), llm.WithReasoningEffort("high")},
+				budget:   128,
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"high"}`,
+			},
+			{
+				name:     "sglang without effort emits nothing",
+				opts:     []llm.Option{llm.WithReasoningDialect(llm.ReasoningSGLang)},
+				budget:   128,
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}]}`,
+			},
+			{
+				name:     "no dialect emits no reasoning fields",
+				opts:     []llm.Option{llm.WithReasoningEffort("high")},
+				budget:   128,
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}]}`,
+			},
+			{
+				name: "openrouter effort overrides extra fields",
+				opts: []llm.Option{llm.WithReasoningDialect(llm.ReasoningOpenRouter), llm.WithReasoningEffort("low"), llm.WithExtraFields(map[string]any{
+					"reasoning": map[string]any{"effort": "max"},
+				})},
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning":{"effort":"low"}}`,
+			},
+			{
+				name: "sglang effort overrides extra fields",
+				opts: []llm.Option{llm.WithReasoningDialect(llm.ReasoningSGLang), llm.WithReasoningEffort("low"), llm.WithExtraFields(map[string]any{
+					"reasoning_effort": "max",
+				})},
+				wantBody: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"low"}`,
+			},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				request := &capturedRequest{}
+				server := chatCompletionServer(t, http.StatusOK, "ok", request, nil)
+				t.Cleanup(server.Close)
+				client := llm.NewClient("chat", append([]llm.Option{llm.WithBaseURL(server.URL)}, test.opts...)...)
+
+				_, err := client.Complete(t.Context(), llm.ChatRequest{
+					Messages:             []llm.ChatMessage{{Role: "user", Content: "hello"}},
+					ReasoningTokenBudget: test.budget,
+				})
+
+				require.NoError(t, err)
+				require.JSONEq(t, test.wantBody, string(request.Body))
+			})
+		}
+	})
+
+	t.Run("retry recovers from transient errors with dialect options", func(t *testing.T) {
 		tests := []struct {
 			name      string
 			newClient func(string) *llm.Client
@@ -303,21 +409,21 @@ func TestClient_Complete(t *testing.T) {
 			{
 				name: "vllm",
 				newClient: func(baseURL string) *llm.Client {
-					return llm.NewVLLM(llm.VLLMConfig{
-						ChatBaseURL: baseURL,
-						ChatModel:   "vllm-chat",
-						Retry:       llm.RetryConfig{Attempts: 2, Delay: time.Nanosecond, DelayType: llm.FixedDelay},
-					})
+					return llm.NewClient("vllm-chat",
+						llm.WithBaseURL(baseURL),
+						llm.WithReasoningDialect(llm.ReasoningVLLM),
+						llm.WithRetry(llm.RetryConfig{Attempts: 2, Delay: time.Nanosecond, DelayType: llm.FixedDelay}),
+					)
 				},
 			},
 			{
 				name: "openrouter",
 				newClient: func(baseURL string) *llm.Client {
-					return llm.NewOpenRouter(llm.OpenRouterConfig{
-						BaseURL:   baseURL,
-						ChatModel: "openrouter-chat",
-						Retry:     llm.RetryConfig{Attempts: 2, Delay: time.Nanosecond, DelayType: llm.FixedDelay},
-					})
+					return llm.NewClient("openrouter-chat",
+						llm.WithBaseURL(baseURL),
+						llm.WithReasoningDialect(llm.ReasoningOpenRouter),
+						llm.WithRetry(llm.RetryConfig{Attempts: 2, Delay: time.Nanosecond, DelayType: llm.FixedDelay}),
+					)
 				},
 			},
 		}
@@ -342,7 +448,7 @@ func TestClient_Complete(t *testing.T) {
 		}
 	})
 
-	t.Run("openrouter zero data retention overrides provider parent field", func(t *testing.T) {
+	t.Run("zero data retention extra fields compose with provider order", func(t *testing.T) {
 		var missingZDR atomic.Bool
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, err := io.ReadAll(r.Body)
@@ -365,14 +471,13 @@ func TestClient_Complete(t *testing.T) {
 		}))
 		t.Cleanup(server.Close)
 
-		client := llm.NewOpenRouter(llm.OpenRouterConfig{
-			BaseURL:                  server.URL,
-			ChatModel:                "test",
-			RequireZeroDataRetention: true,
-			ExtraFields: map[string]any{
-				"provider": map[string]any{"order": []string{"test-provider"}},
-			},
-		})
+		client := llm.NewClient("test",
+			llm.WithBaseURL(server.URL),
+			llm.WithExtraFields(map[string]any{
+				"provider":     map[string]any{"order": []string{"test-provider"}},
+				"provider.zdr": true,
+			}),
+		)
 		for range 100 {
 			_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hello"}}})
 			require.NoError(t, err)
@@ -402,18 +507,18 @@ func TestClient_Complete(t *testing.T) {
 		require.Equal(t, "", messages[3].(map[string]any)["content"])
 	})
 
-	t.Run("reasoning is disabled by default for vllm", func(t *testing.T) {
+	t.Run("reasoning is disabled by default for vllm dialect", func(t *testing.T) {
 		request := &capturedRequest{}
 		server := chatCompletionServer(t, http.StatusOK, `{"ok":true}`, request, nil)
 		t.Cleanup(server.Close)
 
-		client := llm.NewVLLM(llm.VLLMConfig{
-			APIKey:      "local-key",
-			ChatBaseURL: server.URL,
-			ChatModel:   "vllm-chat",
-			Headers:     map[string]string{"X-VLLM-Header": "present"},
-			QueryParams: map[string]string{"backend": "vllm"},
-		})
+		client := llm.NewClient("vllm-chat",
+			llm.WithAPIKey("local-key"),
+			llm.WithBaseURL(server.URL),
+			llm.WithHeaders(map[string]string{"X-VLLM-Header": "present"}),
+			llm.WithQueryParams(map[string]string{"backend": "vllm"}),
+			llm.WithReasoningDialect(llm.ReasoningVLLM),
+		)
 
 		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hello"}}})
 
@@ -429,14 +534,14 @@ func TestClient_Complete(t *testing.T) {
 		require.NotContains(t, request.JSONBody, "reasoning")
 	})
 
-	t.Run("reasoning is disabled by default for openrouter", func(t *testing.T) {
+	t.Run("reasoning is disabled by default for openrouter dialect", func(t *testing.T) {
 		request := &capturedRequest{}
 		server := chatCompletionServer(t, http.StatusOK, `{"ok":true}`, request, nil)
 		t.Cleanup(server.Close)
-		client := llm.NewOpenRouter(llm.OpenRouterConfig{
-			BaseURL:   server.URL,
-			ChatModel: "openrouter-chat",
-		})
+		client := llm.NewClient("openrouter-chat",
+			llm.WithBaseURL(server.URL),
+			llm.WithReasoningDialect(llm.ReasoningOpenRouter),
+		)
 
 		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hello"}}})
 

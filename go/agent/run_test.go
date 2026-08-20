@@ -907,20 +907,20 @@ func TestRunner_Run(t *testing.T) {
 		require.EqualError(t, err, `agent "assistant" has no model`)
 	})
 
-	t.Run("e2e vllm client", func(t *testing.T) {
+	t.Run("e2e local client", func(t *testing.T) {
 		skipE2EInShortMode(t)
-		baseURL := requireE2EEnv(t, vllmBaseURLEnv)
+		baseURL := requireE2EEnv(t, aiBaseURLEnv)
 		ctx, cancel := e2eContext(t)
 		defer cancel()
 
-		client := newVLLME2EClient(t, ctx, baseURL)
+		client := newLocalE2EClient(t, ctx, baseURL)
 
-		runE2EAgent(t, ctx, "vLLM E2E", client, "SAFEAGENT_VLLM_E2E")
+		runE2EAgent(t, ctx, "Local E2E", client, "SAFEAGENT_LOCAL_E2E")
 	})
 }
 
 const (
-	vllmBaseURLEnv             = "VLLM_BASE_URL"
+	aiBaseURLEnv               = "AI_BASE_URL"
 	e2eTimeout                 = 2 * time.Minute
 	e2eAgentMaxCompletionToken = 32
 )
@@ -944,19 +944,21 @@ func requireE2EEnv(t *testing.T, name string) string {
 	return value
 }
 
-func newVLLME2EClient(t *testing.T, ctx context.Context, baseURL string) *llm.Client {
+func newLocalE2EClient(t *testing.T, ctx context.Context, baseURL string) *llm.Client {
 	t.Helper()
-	modelsClient := llm.NewVLLM(llm.VLLMConfig{ChatBaseURL: baseURL})
+	modelsClient := llm.NewClient("ignored", llm.WithBaseURL(baseURL))
 	models, err := modelsClient.Models(ctx)
 	require.NoError(t, err)
-	require.NotEmpty(t, models.Data, "vLLM models response returned no models")
+	require.NotEmpty(t, models.Data, "local models response returned no models")
 	model := strings.TrimSpace(models.Data[0].ID)
-	require.NotEmpty(t, model, "first vLLM model ID is empty")
+	require.NotEmpty(t, model, "first local model ID is empty")
 
-	return llm.NewVLLM(llm.VLLMConfig{
-		ChatBaseURL: baseURL,
-		ChatModel:   model,
-	})
+	return llm.NewClient(model,
+		llm.WithBaseURL(baseURL),
+		llm.WithAPIKey("local"),
+		llm.WithReasoningDialect(llm.ReasoningSGLang),
+		llm.WithReasoningEffort("none"),
+	)
 }
 
 func runE2EAgent(t *testing.T, ctx context.Context, name string, model agent.Model, marker string) *agent.RunResult {

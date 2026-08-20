@@ -31,31 +31,42 @@ const (
 	defaultOpenDuration        = 60 * time.Second
 	defaultSuccessfulProbePass = 1
 	defaultLocalAPIKey         = "local"
-	defaultOpenRouterBaseURL   = DefaultBaseURL
 )
 
 // Client calls an OpenAI-compatible Chat Completions API.
 type Client struct {
-	providerID     string
-	model          string
-	apiKey         string
-	baseURL        string
-	reasoning      reasoningDialect
-	httpClient     *http.Client
-	headers        map[string]string
-	queryParams    map[string]string
-	extraFields    map[string]any
-	maxRespBody    int64
-	requestTimeout time.Duration
-	retry          *retryConfig
+	providerID      string
+	model           string
+	apiKey          string
+	baseURL         string
+	reasoning       ReasoningDialect
+	reasoningEffort string
+	httpClient      *http.Client
+	headers         map[string]string
+	queryParams     map[string]string
+	extraFields     map[string]any
+	maxRespBody     int64
+	requestTimeout  time.Duration
+	retry           *retryConfig
 }
 
-type reasoningDialect uint8
+// ReasoningDialect selects the provider-specific wire format used to enable,
+// disable, and size reasoning. The zero value emits no reasoning controls;
+// reasoning options are ignored without a dialect.
+type ReasoningDialect uint8
 
+// Supported reasoning dialects.
 const (
-	reasoningDialectNone reasoningDialect = iota
-	reasoningDialectOpenRouter
-	reasoningDialectVLLM
+	// ReasoningOpenRouter targets OpenRouter: a "reasoning" object with either
+	// "max_tokens" (token budget) or "effort" (qualitative level).
+	ReasoningOpenRouter ReasoningDialect = iota + 1
+	// ReasoningVLLM targets vLLM: "thinking_token_budget" plus
+	// "chat_template_kwargs.enable_thinking", or "reasoning_effort".
+	ReasoningVLLM
+	// ReasoningSGLang targets SGLang: top-level "reasoning_effort". SGLang has
+	// no token budget parameter, so ReasoningTokenBudget is ignored and only
+	// WithReasoningEffort controls reasoning.
+	ReasoningSGLang
 )
 
 // Option customizes a Client.
@@ -111,8 +122,18 @@ func WithRequestTimeout(timeout time.Duration) Option {
 	return func(c *Client) { c.requestTimeout = timeout }
 }
 
-func withReasoningDialect(dialect reasoningDialect) Option {
+// WithReasoningDialect selects the provider-specific wire format for reasoning
+// controls. Without a dialect, reasoning options are ignored.
+func WithReasoningDialect(dialect ReasoningDialect) Option {
 	return func(c *Client) { c.reasoning = dialect }
+}
+
+// WithReasoningEffort sets a qualitative reasoning level, for example "none",
+// "low", "medium", or "high". Providers define the accepted values; the effort
+// is passed through unvalidated. Effort takes precedence over
+// ReasoningTokenBudget and requires a reasoning dialect.
+func WithReasoningEffort(effort string) Option {
+	return func(c *Client) { c.reasoningEffort = effort }
 }
 
 // NewClient builds a Chat Completions client for model. By default it uses
@@ -146,87 +167,6 @@ func NewClient(model string, opts ...Option) *Client {
 	return c
 }
 
-// VLLMConfig configures a vLLM OpenAI-compatible Chat Completions client.
-type VLLMConfig struct {
-	ProviderID  string
-	APIKey      string
-	ChatBaseURL string
-	ChatModel   string
-	Retry       RetryConfig
-	Headers     map[string]string
-	QueryParams map[string]string
-	ExtraFields map[string]any
-}
-
-// NewVLLM builds a vLLM Chat Completions client. If APIKey is empty, the
-// client uses "local" because local vLLM deployments commonly ignore auth.
-func NewVLLM(cfg VLLMConfig) *Client {
-	apiKey := cmp.Or(cfg.APIKey, defaultLocalAPIKey)
-	extraFields := maps.Clone(cfg.ExtraFields)
-	if extraFields == nil {
-		extraFields = map[string]any{}
-	}
-	return NewClient(cfg.ChatModel,
-		WithProviderID(cfg.ProviderID),
-		WithAPIKey(apiKey),
-		WithBaseURL(cfg.ChatBaseURL),
-		WithRetry(cfg.Retry),
-		withReasoningDialect(reasoningDialectVLLM),
-		WithHeaders(cfg.Headers),
-		WithQueryParams(cfg.QueryParams),
-		WithExtraFields(extraFields),
-	)
-}
-
-// OpenRouterConfig configures OpenRouter's OpenAI-compatible Chat Completions
-// API.
-type OpenRouterConfig struct {
-	ProviderID               string
-	APIKey                   string
-	BaseURL                  string
-	ChatModel                string
-	Retry                    RetryConfig
-	SiteURL                  string
-	AppTitle                 string
-	RequireZeroDataRetention bool
-	Headers                  map[string]string
-	QueryParams              map[string]string
-	ExtraFields              map[string]any
-}
-
-// NewOpenRouter builds an OpenRouter Chat Completions client. If BaseURL is
-// empty, the OpenRouter API base URL is used.
-func NewOpenRouter(cfg OpenRouterConfig) *Client {
-	baseURL := cmp.Or(cfg.BaseURL, defaultOpenRouterBaseURL)
-	headers := map[string]string{}
-	if cfg.SiteURL != "" {
-		headers["HTTP-Referer"] = cfg.SiteURL
-	}
-	if cfg.AppTitle != "" {
-		headers["X-Title"] = cfg.AppTitle
-	}
-	maps.Copy(headers, cfg.Headers)
-
-	extraFields := maps.Clone(cfg.ExtraFields)
-	if extraFields == nil {
-		extraFields = map[string]any{}
-	}
-	if cfg.RequireZeroDataRetention {
-		extraFields["provider.zdr"] = true
-	}
-
-	return NewClient(cfg.ChatModel,
-		WithProviderID(cfg.ProviderID),
-		WithAPIKey(cfg.APIKey),
-		WithBaseURL(baseURL),
-		WithRetry(cfg.Retry),
-		withReasoningDialect(reasoningDialectOpenRouter),
-		WithHeaders(headers),
-		WithQueryParams(cfg.QueryParams),
-		WithExtraFields(extraFields),
-	)
-}
-
 // ChatRequest is an OpenAI-compatible Chat Completions request without the
 // model field. Client injects its configured model into each request.
 type ChatRequest struct {
@@ -235,9 +175,11 @@ type ChatRequest struct {
 	Temperature *float64      `json:"temperature,omitempty"`
 	TopP        *float64      `json:"top_p,omitempty"`
 	MaxTokens   *int          `json:"max_completion_tokens,omitempty"`
-	// ReasoningTokenBudget enables reasoning when greater than zero. NewVLLM and
-	// NewOpenRouter translate non-positive values into provider-specific
-	// reasoning-off payloads.
+	// ReasoningTokenBudget enables reasoning when greater than zero and a
+	// reasoning dialect is configured. ReasoningOpenRouter and ReasoningVLLM
+	// translate non-positive values into provider-specific reasoning-off
+	// payloads; ReasoningSGLang ignores the budget in favor of
+	// WithReasoningEffort.
 	ReasoningTokenBudget int               `json:"-"`
 	ParallelToolCalls    *bool             `json:"parallel_tool_calls,omitempty"`
 	ToolChoice           any               `json:"tool_choice,omitempty"`
@@ -517,7 +459,7 @@ func (c *Client) marshalRequest(req ChatRequest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(c.extraFields) == 0 && c.reasoning == reasoningDialectNone {
+	if len(c.extraFields) == 0 && c.reasoning == 0 {
 		return body, nil
 	}
 	var payload map[string]any
@@ -526,7 +468,7 @@ func (c *Client) marshalRequest(req ChatRequest) ([]byte, error) {
 	}
 	responseFormat := payload["response_format"]
 	applyExtraFields(payload, c.extraFields)
-	applyReasoning(payload, c.reasoning, req.ReasoningTokenBudget)
+	applyReasoning(payload, c.reasoning, req.ReasoningTokenBudget, c.reasoningEffort)
 	if responseFormat != nil {
 		payload["response_format"] = responseFormat
 	}
@@ -672,9 +614,11 @@ func setJSONPath(payload map[string]any, path []string, value any) {
 	setJSONPath(next, path[1:], value)
 }
 
-func applyReasoning(payload map[string]any, dialect reasoningDialect, budget int) {
+// applyReasoning translates reasoning controls into provider-specific payload
+// fields. A non-empty effort takes precedence over the token budget.
+func applyReasoning(payload map[string]any, dialect ReasoningDialect, budget int, effort string) {
 	switch dialect {
-	case reasoningDialectOpenRouter:
+	case ReasoningOpenRouter:
 		reasoning, ok := payload["reasoning"].(map[string]any)
 		if !ok {
 			reasoning = map[string]any{}
@@ -683,6 +627,8 @@ func applyReasoning(payload map[string]any, dialect reasoningDialect, budget int
 		delete(reasoning, "enabled")
 		delete(reasoning, "max_tokens")
 		switch {
+		case effort != "":
+			reasoning["effort"] = effort
 		case budget > 0:
 			reasoning["max_tokens"] = budget
 		default:
@@ -690,16 +636,28 @@ func applyReasoning(payload map[string]any, dialect reasoningDialect, budget int
 		}
 		payload["reasoning"] = reasoning
 		delete(payload, "reasoning_effort")
-	case reasoningDialectVLLM:
+	case ReasoningVLLM:
 		delete(payload, "reasoning")
-		if budget > 0 {
+		switch {
+		case effort != "":
+			delete(payload, "thinking_token_budget")
+			payload["reasoning_effort"] = effort
+			setJSONPath(payload, []string{"chat_template_kwargs", "enable_thinking"}, effort != "none")
+		case budget > 0:
 			delete(payload, "reasoning_effort")
 			payload["thinking_token_budget"] = budget
 			setJSONPath(payload, []string{"chat_template_kwargs", "enable_thinking"}, true)
+		default:
+			delete(payload, "thinking_token_budget")
+			payload["reasoning_effort"] = "none"
+			setJSONPath(payload, []string{"chat_template_kwargs", "enable_thinking"}, false)
+		}
+	case ReasoningSGLang:
+		if effort == "" {
 			return
 		}
+		delete(payload, "reasoning")
 		delete(payload, "thinking_token_budget")
-		payload["reasoning_effort"] = "none"
-		setJSONPath(payload, []string{"chat_template_kwargs", "enable_thinking"}, false)
+		payload["reasoning_effort"] = effort
 	}
 }

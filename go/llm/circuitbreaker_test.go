@@ -230,10 +230,10 @@ func TestCircuitBreaker_Complete(t *testing.T) {
 		require.Equal(t, int32(1), fallbackHits.Load())
 	})
 
-	t.Run("e2e primary failure falls back to vllm", func(t *testing.T) {
+	t.Run("e2e primary failure falls back to local", func(t *testing.T) {
 		skipE2EInShortMode(t)
 		apiKey := requireE2EEnv(t, openRouterAPIKeyEnv)
-		baseURL := requireE2EEnv(t, vllmBaseURLEnv)
+		baseURL := requireE2EEnv(t, aiBaseURLEnv)
 		ctx, cancel := e2eContext(t)
 		defer cancel()
 
@@ -246,7 +246,7 @@ func TestCircuitBreaker_Complete(t *testing.T) {
 		t.Cleanup(primaryServer.Close)
 
 		primary := newOpenRouterE2EClient(apiKey, primaryServer.URL)
-		fallback := newVLLME2EClient(t, ctx, baseURL)
+		fallback := newLocalE2EClient(t, ctx, baseURL)
 		breaker := llm.NewCircuitBreakerWithConfig(llm.BreakerConfig{FailureThreshold: 1}, primary, fallback)
 
 		runLLME2ECompletion(t, ctx, breaker, "SAFEAGENT_LLM_CIRCUIT_BREAKER_E2E")

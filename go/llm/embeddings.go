@@ -2,12 +2,10 @@ package llm
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"time"
 )
@@ -20,80 +18,6 @@ type EmbeddingConfig struct {
 // EmbeddingClient calls an OpenAI-compatible Embeddings API.
 type EmbeddingClient struct {
 	client *Client
-}
-
-// VLLMEmbeddingConfig configures a vLLM OpenAI-compatible Embeddings client.
-type VLLMEmbeddingConfig struct {
-	ProviderID  string
-	APIKey      string
-	BaseURL     string
-	Model       string
-	Retry       RetryConfig
-	Headers     map[string]string
-	QueryParams map[string]string
-	ExtraFields map[string]any
-}
-
-// NewVLLMEmbedding builds a vLLM Embeddings client. If APIKey is empty, the
-// client uses "local" because local vLLM deployments commonly ignore auth.
-func NewVLLMEmbedding(cfg VLLMEmbeddingConfig) *EmbeddingClient {
-	apiKey := cmp.Or(cfg.APIKey, defaultLocalAPIKey)
-	return NewEmbeddingClient(EmbeddingConfig{Model: cfg.Model},
-		WithProviderID(cfg.ProviderID),
-		WithAPIKey(apiKey),
-		WithBaseURL(cfg.BaseURL),
-		WithRetry(cfg.Retry),
-		WithHeaders(cfg.Headers),
-		WithQueryParams(cfg.QueryParams),
-		WithExtraFields(cfg.ExtraFields),
-	)
-}
-
-// OpenRouterEmbeddingConfig configures OpenRouter's Embeddings API.
-type OpenRouterEmbeddingConfig struct {
-	ProviderID               string
-	APIKey                   string
-	BaseURL                  string
-	Model                    string
-	Retry                    RetryConfig
-	SiteURL                  string
-	AppTitle                 string
-	RequireZeroDataRetention bool
-	Headers                  map[string]string
-	QueryParams              map[string]string
-	ExtraFields              map[string]any
-}
-
-// NewOpenRouterEmbedding builds an OpenRouter Embeddings client. If BaseURL
-// is empty, the OpenRouter API base URL is used.
-func NewOpenRouterEmbedding(cfg OpenRouterEmbeddingConfig) *EmbeddingClient {
-	baseURL := cmp.Or(cfg.BaseURL, defaultOpenRouterBaseURL)
-	headers := map[string]string{}
-	if cfg.SiteURL != "" {
-		headers["HTTP-Referer"] = cfg.SiteURL
-	}
-	if cfg.AppTitle != "" {
-		headers["X-Title"] = cfg.AppTitle
-	}
-	maps.Copy(headers, cfg.Headers)
-
-	extraFields := maps.Clone(cfg.ExtraFields)
-	if extraFields == nil {
-		extraFields = map[string]any{}
-	}
-	if cfg.RequireZeroDataRetention {
-		extraFields["provider.zdr"] = true
-	}
-
-	return NewEmbeddingClient(EmbeddingConfig{Model: cfg.Model},
-		WithProviderID(cfg.ProviderID),
-		WithAPIKey(cfg.APIKey),
-		WithBaseURL(baseURL),
-		WithRetry(cfg.Retry),
-		WithHeaders(headers),
-		WithQueryParams(cfg.QueryParams),
-		WithExtraFields(extraFields),
-	)
 }
 
 // NewEmbeddingClient builds an Embeddings client.

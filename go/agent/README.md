@@ -6,8 +6,8 @@ guardrails, and a run loop that drives a model until a final output.
 
 The `agent` package is provider-agnostic. The top-level `llm` package provides
 plain-HTTP clients for OpenAI-compatible Chat Completions and Embeddings APIs
-(OpenAI, OpenRouter, Ollama, vLLM, etc.). It owns the wire types, so provider
-extensions such as vLLM's `reasoning_content` are first-class.
+(OpenAI, OpenRouter, Ollama, SGLang, vLLM, etc.). It owns the wire types, so
+provider extensions such as vLLM's `reasoning_content` are first-class.
 
 ## Quick start
 
@@ -19,10 +19,14 @@ import (
 	"github.com/DavidNix/safeagent/go/llm"
 )
 
-model := llm.NewOpenRouter(llm.OpenRouterConfig{
-	APIKey:    os.Getenv("OPENROUTER_API_KEY"),
-	ChatModel: "openai/gpt-4.1",
-})
+model := llm.NewClient("openai/gpt-4.1",
+	llm.WithAPIKey(os.Getenv("OPENROUTER_API_KEY")),
+	llm.WithHeaders(map[string]string{
+		"HTTP-Referer": "https://example.com",
+		"X-Title":      "My App",
+	}),
+	llm.WithReasoningDialect(llm.ReasoningOpenRouter),
+)
 assistant := &agent.Agent{
 	Name:         "Assistant",
 	Instructions: "You are a helpful assistant.",
@@ -334,17 +338,17 @@ the requests it received (see `run_test.go` for a reference implementation).
 Any backend — a different vendor API, a local model, a rules engine — plugs
 in the same way.
 
-The `llm` package options include `llm.WithBaseURL` (point it at any
-OpenAI-compatible server), `llm.WithAPIKey`, `llm.WithHTTPClient`, static
-headers/query params, and constructor-level JSON extra fields for provider
-extensions. By default, each client is attempted once and has a 60-second
+The `llm` package has one client configured entirely through options:
+`llm.WithBaseURL` (point it at any OpenAI-compatible server), `llm.WithAPIKey`,
+`llm.WithHTTPClient`, static headers/query params (`llm.WithHeaders`,
+`llm.WithQueryParams`), and JSON extra body fields for provider extensions
+(`llm.WithExtraFields`; dotted keys create nested objects, for example
+`provider.zdr`). By default, each client is attempted once and has a 60-second
 request timeout. Use `llm.WithRequestTimeout` to change the client default;
 zero or a negative duration disables it.
 
-Retries are also off by default. Enable them on generic clients with
-`llm.WithRetry`, or set the shared `Retry` field on a vLLM or OpenRouter
-configuration. `Attempts` includes the initial request, so values below two
-leave retries disabled:
+Retries are also off by default. Enable them with `llm.WithRetry`; `Attempts`
+includes the initial request, so values below two leave retries disabled:
 
 ```go
 client := llm.NewClient("model",
@@ -393,11 +397,10 @@ limit errors fall back without counting against the primary. HTTP 401, 403, 404,
 408, 413, 429, 5xx responses, transport errors, provider timeouts, and unusable
 successful responses count against it.
 
-Use `WithProviderID` or the provider configuration's `ProviderID` field with
-`BreakerConfig.OnFailover` to observe errors that cause another provider to be
-attempted. Routing directly to a fallback while the circuit is already open
-does not emit an event. The callback runs synchronously outside the breaker
-lock and must be safe for concurrent use:
+Use `llm.WithProviderID` with `BreakerConfig.OnFailover` to observe errors that
+cause another provider to be attempted. Routing directly to a fallback while
+the circuit is already open does not emit an event. The callback runs
+synchronously outside the breaker lock and must be safe for concurrent use:
 
 ```go
 breaker := llm.NewCircuitBreakerWithConfig(llm.BreakerConfig{
@@ -413,21 +416,19 @@ breaker := llm.NewCircuitBreakerWithConfig(llm.BreakerConfig{
 }, primary, fallback)
 ```
 
-For embeddings, use `llm.NewEmbeddingClient`, `llm.NewVLLMEmbedding`, or
-`llm.NewOpenRouterEmbedding`. `llm.EmbeddingCircuitBreaker` provides the same
-failover behavior:
+For embeddings, use `llm.NewEmbeddingClient` with the same options.
+`llm.EmbeddingCircuitBreaker` provides the same failover behavior:
 
 ```go
-primary := llm.NewVLLMEmbedding(llm.VLLMEmbeddingConfig{
-	ProviderID: "vllm-primary",
-	BaseURL:    "http://ai1-inference:8001/v1",
-	Model:      "BAAI/bge-m3",
-})
-fallback := llm.NewOpenRouterEmbedding(llm.OpenRouterEmbeddingConfig{
-	ProviderID: "openrouter-fallback",
-	APIKey:     os.Getenv("OPENROUTER_API_KEY"),
-	Model:      "baai/bge-m3",
-})
+primary := llm.NewEmbeddingClient(llm.EmbeddingConfig{Model: "BAAI/bge-m3"},
+	llm.WithProviderID("sglang-primary"),
+	llm.WithBaseURL("http://ai1-inference:30000/v1"),
+	llm.WithAPIKey("local"),
+)
+fallback := llm.NewEmbeddingClient(llm.EmbeddingConfig{Model: "baai/bge-m3"},
+	llm.WithProviderID("openrouter-fallback"),
+	llm.WithAPIKey(os.Getenv("OPENROUTER_API_KEY")),
+)
 embedder := llm.NewEmbeddingCircuitBreaker(primary, fallback)
 response, err := embedder.Embed(ctx, llm.EmbeddingRequest{
 	Input: []string{"first document", "second document"},
@@ -440,23 +441,40 @@ as the primary. Equal vector dimensions and similar model names do not make
 embeddings from different models compatible.
 
 Reasoning models served with a reasoning parser (for example
-`vllm serve ... --reasoning-parser deepseek_r1`) return their thinking in a
-`reasoning` field (`reasoning_content` on compatible legacy endpoints). The
+`sglang.launch_server ... --reasoning-parser qwen3` or
+`vllm serve ... --reasoning-parser deepseek_r1`) return their thinking in
+`reasoning_content` (a `reasoning` field on compatible legacy endpoints). The
 runner converts it into an `agent.Reasoning` item and never replays reasoning
 items back to the model when converting history into requests.
 
-Reasoning is disabled by default. Set a positive per-agent token budget to
-enable it:
+Reasoning is disabled by default and requires a dialect: the model must be
+built with `llm.WithReasoningDialect` (`ReasoningOpenRouter`, `ReasoningVLLM`,
+or `ReasoningSGLang`). Without one, reasoning settings are ignored. Set a
+positive per-agent token budget to enable it:
 
 ```go
 assistant.ModelSettings.ReasoningTokenBudget = 256
 ```
 
 The runner copies this value to `llm.ChatRequest.ReasoningTokenBudget` on every
-turn. OpenRouter receives `reasoning.max_tokens`; vLLM receives
-`thinking_token_budget` and an enabled chat template. A non-positive value
-sends each provider's reasoning-off controls. Handoff targets and agents used
-as tools use their own `ModelSettings`.
+turn. Handoff targets and agents used as tools use their own `ModelSettings`.
+
+Effort support varies by provider:
+
+| Provider   | Budget wire fields                                              | Effort wire fields                                             | Notes                                                                                                    |
+|------------|-----------------------------------------------------------------|----------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
+| OpenRouter | `reasoning.max_tokens`                                          | `reasoning.effort`                                             | Effort values are model-dependent.                                                                       |
+| vLLM       | `thinking_token_budget`, `chat_template_kwargs.enable_thinking` | `reasoning_effort`, `chat_template_kwargs.enable_thinking`     | Effort alone is usually inert; the template toggle is the dependable control.                            |
+| SGLang     | none (ignored)                                                  | `reasoning_effort`                                             | Accepts `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` or a 0.0–0.99 float; the server propagates it to per-model chat-template kwargs. |
+
+Effort takes precedence over the budget on every dialect, and `"none"`
+disables reasoning everywhere. A non-positive budget sends OpenRouter's and
+vLLM's reasoning-off controls; SGLang emits nothing without an effort, so set
+`llm.WithReasoningEffort("none")` explicitly to disable thinking on a
+thinking model. OpenAI accepts a top-level `reasoning_effort` too but has no
+dialect; pass it through
+`llm.WithExtraFields(map[string]any{"reasoning_effort": "high"})` on a
+dialect-less client.
 
 ## Not ported (yet)
 

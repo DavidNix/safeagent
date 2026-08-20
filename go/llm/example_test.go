@@ -93,6 +93,94 @@ func ExampleClient_Complete_withRetry() {
 	// Recovered
 }
 
+func ExampleClient_Complete_withReasoning() {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Reasoning struct {
+				MaxTokens int `json:"max_tokens"`
+			} `json:"reasoning"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			panic(err)
+		}
+		fmt.Println("reasoning budget:", request.Reasoning.MaxTokens)
+		writeJSON(w, llm.ChatResponse{
+			Choices: []llm.ChatChoice{{
+				Message: llm.ChatMessage{
+					Role:             "assistant",
+					Content:          "The answer is 4.",
+					ReasoningContent: "2+2 equals 4.",
+				},
+				FinishReason: "stop",
+			}},
+		})
+	}))
+	defer server.Close()
+
+	client := llm.NewClient("example-model",
+		llm.WithBaseURL(server.URL),
+		llm.WithReasoningDialect(llm.ReasoningOpenRouter),
+	)
+	response, err := client.Complete(context.Background(), llm.ChatRequest{
+		Messages:             []llm.ChatMessage{{Role: "user", Content: "What is 2+2?"}},
+		ReasoningTokenBudget: 512,
+	})
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println(response.Choices[0].Message.ReasoningContent)
+	fmt.Println(response.Choices[0].Message.Content)
+
+	// Output:
+	// reasoning budget: 512
+	// 2+2 equals 4.
+	// The answer is 4.
+}
+
+func ExampleClient_Complete_withReasoningEffort() {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			panic(err)
+		}
+		fmt.Println("reasoning effort:", request.ReasoningEffort)
+		writeJSON(w, llm.ChatResponse{
+			Choices: []llm.ChatChoice{{
+				Message: llm.ChatMessage{
+					Role:             "assistant",
+					Content:          "The answer is 4.",
+					ReasoningContent: "2+2 equals 4.",
+				},
+				FinishReason: "stop",
+			}},
+		})
+	}))
+	defer server.Close()
+
+	client := llm.NewClient("example-model",
+		llm.WithBaseURL(server.URL),
+		llm.WithReasoningDialect(llm.ReasoningSGLang),
+		llm.WithReasoningEffort("high"),
+	)
+	response, err := client.Complete(context.Background(), llm.ChatRequest{
+		Messages: []llm.ChatMessage{{Role: "user", Content: "What is 2+2?"}},
+	})
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println(response.Choices[0].Message.ReasoningContent)
+	fmt.Println(response.Choices[0].Message.Content)
+
+	// Output:
+	// reasoning effort: high
+	// 2+2 equals 4.
+	// The answer is 4.
+}
+
 func ExampleStructuredOutput() {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -235,7 +323,7 @@ func ExampleClient_Models() {
 	// large-model
 }
 
-func ExampleNewOpenRouter() {
+func ExampleNewClient_openRouter() {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -254,14 +342,16 @@ func ExampleNewOpenRouter() {
 	}))
 	defer server.Close()
 
-	client := llm.NewOpenRouter(llm.OpenRouterConfig{
-		APIKey:                   "example-key",
-		BaseURL:                  server.URL,
-		ChatModel:                "openrouter/model",
-		SiteURL:                  "https://example.com",
-		AppTitle:                 "Example App",
-		RequireZeroDataRetention: true,
-	})
+	client := llm.NewClient("openrouter/model",
+		llm.WithAPIKey("example-key"),
+		llm.WithBaseURL(server.URL),
+		llm.WithHeaders(map[string]string{
+			"HTTP-Referer": "https://example.com",
+			"X-Title":      "Example App",
+		}),
+		llm.WithExtraFields(map[string]any{"provider.zdr": true}),
+		llm.WithReasoningDialect(llm.ReasoningOpenRouter),
+	)
 	_, err := client.Complete(context.Background(), llm.ChatRequest{
 		Messages: []llm.ChatMessage{{Role: "user", Content: "Hello"}},
 	})

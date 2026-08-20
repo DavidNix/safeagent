@@ -59,28 +59,29 @@ func TestEmbeddingClient_Embed(t *testing.T) {
 		require.Equal(t, llm.EmbeddingUsage{PromptTokens: 4, TotalTokens: 4}, resp.Usage)
 	})
 
-	t.Run("provider constructors apply vllm and openrouter configuration", func(t *testing.T) {
+	t.Run("provider option recipes apply vllm and openrouter configuration", func(t *testing.T) {
 		primaryServer := embeddingServer(t, http.StatusServiceUnavailable, nil, nil)
 		t.Cleanup(primaryServer.Close)
 		fallbackRequest := &capturedRequest{}
 		fallbackServer := embeddingServer(t, http.StatusOK, fallbackRequest, nil)
 		t.Cleanup(fallbackServer.Close)
-		primary := llm.NewVLLMEmbedding(llm.VLLMEmbeddingConfig{
-			ProviderID: "vllm-primary",
-			BaseURL:    primaryServer.URL,
-			Model:      "vllm-embed",
-		})
-		fallback := llm.NewOpenRouterEmbedding(llm.OpenRouterEmbeddingConfig{
-			ProviderID:               "openrouter-fallback",
-			APIKey:                   "openrouter-key",
-			BaseURL:                  fallbackServer.URL,
-			Model:                    "openrouter-embed",
-			SiteURL:                  "https://safeagent.example",
-			AppTitle:                 "SafeAgent",
-			RequireZeroDataRetention: true,
-			Headers:                  map[string]string{"X-Test": "yes"},
-			QueryParams:              map[string]string{"route": "openrouter"},
-		})
+		primary := llm.NewEmbeddingClient(llm.EmbeddingConfig{Model: "vllm-embed"},
+			llm.WithProviderID("vllm-primary"),
+			llm.WithAPIKey("local"),
+			llm.WithBaseURL(primaryServer.URL),
+		)
+		fallback := llm.NewEmbeddingClient(llm.EmbeddingConfig{Model: "openrouter-embed"},
+			llm.WithProviderID("openrouter-fallback"),
+			llm.WithAPIKey("openrouter-key"),
+			llm.WithBaseURL(fallbackServer.URL),
+			llm.WithHeaders(map[string]string{
+				"HTTP-Referer": "https://safeagent.example",
+				"X-Title":      "SafeAgent",
+				"X-Test":       "yes",
+			}),
+			llm.WithQueryParams(map[string]string{"route": "openrouter"}),
+			llm.WithExtraFields(map[string]any{"provider.zdr": true}),
+		)
 		events := make(chan llm.FailoverEvent, 1)
 		breaker := llm.NewEmbeddingCircuitBreakerWithConfig(llm.BreakerConfig{
 			OnFailover: func(_ context.Context, event llm.FailoverEvent) {
@@ -104,7 +105,7 @@ func TestEmbeddingClient_Embed(t *testing.T) {
 		require.Equal(t, "openrouter-fallback", event.ToProvider)
 	})
 
-	t.Run("provider retry configs recover from transient errors", func(t *testing.T) {
+	t.Run("retry recovers from transient errors", func(t *testing.T) {
 		tests := []struct {
 			name      string
 			newClient func(string) *llm.EmbeddingClient
@@ -112,21 +113,19 @@ func TestEmbeddingClient_Embed(t *testing.T) {
 			{
 				name: "vllm",
 				newClient: func(baseURL string) *llm.EmbeddingClient {
-					return llm.NewVLLMEmbedding(llm.VLLMEmbeddingConfig{
-						BaseURL: baseURL,
-						Model:   "vllm-embed",
-						Retry:   llm.RetryConfig{Attempts: 2, Delay: time.Nanosecond, DelayType: llm.FixedDelay},
-					})
+					return llm.NewEmbeddingClient(llm.EmbeddingConfig{Model: "vllm-embed"},
+						llm.WithBaseURL(baseURL),
+						llm.WithRetry(llm.RetryConfig{Attempts: 2, Delay: time.Nanosecond, DelayType: llm.FixedDelay}),
+					)
 				},
 			},
 			{
 				name: "openrouter",
 				newClient: func(baseURL string) *llm.EmbeddingClient {
-					return llm.NewOpenRouterEmbedding(llm.OpenRouterEmbeddingConfig{
-						BaseURL: baseURL,
-						Model:   "openrouter-embed",
-						Retry:   llm.RetryConfig{Attempts: 2, Delay: time.Nanosecond, DelayType: llm.FixedDelay},
-					})
+					return llm.NewEmbeddingClient(llm.EmbeddingConfig{Model: "openrouter-embed"},
+						llm.WithBaseURL(baseURL),
+						llm.WithRetry(llm.RetryConfig{Attempts: 2, Delay: time.Nanosecond, DelayType: llm.FixedDelay}),
+					)
 				},
 			},
 		}
@@ -151,12 +150,12 @@ func TestEmbeddingClient_Embed(t *testing.T) {
 		}
 	})
 
-	t.Run("e2e vllm embedding client", func(t *testing.T) {
+	t.Run("e2e local embedding client", func(t *testing.T) {
 		skipE2EInShortMode(t)
-		baseURL := requireE2EEnv(t, vllmEmbeddingBaseURLEnv)
+		baseURL := requireE2EEnv(t, aiEmbeddingBaseURLEnv)
 		ctx, cancel := e2eContext(t)
 		defer cancel()
-		client := newVLLMEmbeddingE2EClient(t, ctx, baseURL)
+		client := newLocalEmbeddingE2EClient(t, ctx, baseURL)
 
 		resp, err := client.Embed(ctx, llm.EmbeddingRequest{Input: []string{"SafeAgent embedding end-to-end test"}})
 
@@ -586,12 +585,12 @@ func TestEmbeddingCircuitBreaker_Embed(t *testing.T) {
 		require.Equal(t, int32(1), fallbackHits.Load())
 	})
 
-	t.Run("e2e primary failure falls back to vllm", func(t *testing.T) {
+	t.Run("e2e primary failure falls back to local", func(t *testing.T) {
 		skipE2EInShortMode(t)
-		baseURL := requireE2EEnv(t, vllmEmbeddingBaseURLEnv)
+		baseURL := requireE2EEnv(t, aiEmbeddingBaseURLEnv)
 		ctx, cancel := e2eContext(t)
 		defer cancel()
-		fallback := newVLLMEmbeddingE2EClient(t, ctx, baseURL)
+		fallback := newLocalEmbeddingE2EClient(t, ctx, baseURL)
 		primaryServer := embeddingServer(t, http.StatusServiceUnavailable, nil, nil)
 		t.Cleanup(primaryServer.Close)
 		primary := llm.NewEmbeddingClient(llm.EmbeddingConfig{
@@ -607,19 +606,22 @@ func TestEmbeddingCircuitBreaker_Embed(t *testing.T) {
 	})
 }
 
-func newVLLMEmbeddingE2EClient(t *testing.T, ctx context.Context, baseURL string) *llm.EmbeddingClient {
+func newLocalEmbeddingE2EClient(t *testing.T, ctx context.Context, baseURL string) *llm.EmbeddingClient {
 	t.Helper()
-	model := vllmEmbeddingModel(t, ctx, baseURL)
-	return llm.NewVLLMEmbedding(llm.VLLMEmbeddingConfig{BaseURL: baseURL, Model: model})
+	model := localEmbeddingModel(t, ctx, baseURL)
+	return llm.NewEmbeddingClient(llm.EmbeddingConfig{Model: model},
+		llm.WithBaseURL(baseURL),
+		llm.WithAPIKey("local"),
+	)
 }
 
-func vllmEmbeddingModel(t *testing.T, ctx context.Context, baseURL string) string {
+func localEmbeddingModel(t *testing.T, ctx context.Context, baseURL string) string {
 	t.Helper()
 	modelsClient := llm.NewClient("ignored", llm.WithBaseURL(baseURL))
 	models, err := modelsClient.Models(ctx)
 	require.NoError(t, err)
-	require.NotEmpty(t, models.Data, "vLLM embeddings models response returned no models")
-	require.NotEmpty(t, models.Data[0].ID, "first vLLM embedding model ID is empty")
+	require.NotEmpty(t, models.Data, "local embeddings models response returned no models")
+	require.NotEmpty(t, models.Data[0].ID, "first local embedding model ID is empty")
 	return models.Data[0].ID
 }
 
