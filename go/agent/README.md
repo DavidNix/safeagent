@@ -564,10 +564,14 @@ errors, pending work, noisy tool output, tool-pair integrity, and repeated
 compaction. For each case the test forces proactive compaction, asks a
 recall-dependent follow-up through the same session, and emits exactly one
 compact JSON object between literal standalone `SAFEAGENT_EVAL_BEGIN` and
-`SAFEAGENT_EVAL_END` lines. Each artifact carries the schema version, case
-name, source transcript, expected facts, forbidden claims, scoring rubric,
-summary, retained tail, continuation prompt and output, usage, and before/after
-token estimates for an external judge.
+`SAFEAGENT_EVAL_END` lines. Each schema-v2 artifact carries the schema version,
+resolved model name, the actual uncompressed source transcript, expected facts,
+forbidden claims, scoring rubric, summary, retained tail, continuation prompt
+and output, usage, and before/after token estimates. The estimates compare the
+real uncompressed dialogue (built from each run's user prompt and generated
+items) against the effective compacted history, so they reflect the live
+conversation rather than a static fixture. A `model` field records the resolved
+model name for provenance.
 
 ## Not ported (yet)
 
