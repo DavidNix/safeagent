@@ -8,26 +8,22 @@ import (
 	"strings"
 )
 
-// Agent is a configured LLM agent: instructions, a model, and the tools,
-// handoffs, and guardrails available during a run.
+// Agent is a configured LLM agent: instructions, a model, and the tools
+// and guardrails available during a run.
 type Agent struct {
-	// Name identifies the agent in handoffs and results.
+	// Name identifies the agent in results.
 	Name string
 	// Instructions is the static system prompt for the agent.
 	Instructions string
 	// InstructionsFunc, when set, resolves the system prompt dynamically and
 	// takes precedence over Instructions.
 	InstructionsFunc func(ctx context.Context, rc *RunContext, agent *Agent) (string, error)
-	// HandoffDescription describes the agent when it is a handoff target.
-	HandoffDescription string
 	// Model produces responses for the agent.
 	Model Model
 	// ModelSettings tunes model request and generation parameters.
 	ModelSettings ModelSettings
 	// Tools are the function tools available to the model.
 	Tools []Tool
-	// Handoffs are the agents this agent can delegate to.
-	Handoffs []Handoff
 	// InputGuardrails run against the run input before the first model call.
 	InputGuardrails []InputGuardrail
 	// OutputGuardrails run against the final output of the run.
@@ -86,27 +82,10 @@ func (a *Agent) toolByName(name string) (Tool, bool) {
 	return Tool{}, false
 }
 
-func (a *Agent) handoffByToolName(name string) (Handoff, bool) {
-	for _, handoff := range a.Handoffs {
-		if handoff.toolName() == name {
-			return handoff, true
-		}
-	}
-	return Handoff{}, false
-}
-
 func (a *Agent) toolDefinitions() []ToolDefinition {
 	defs := make([]ToolDefinition, 0, len(a.Tools))
 	for _, tool := range a.Tools {
 		defs = append(defs, tool.definition())
-	}
-	return defs
-}
-
-func (a *Agent) handoffDefinitions() []HandoffDefinition {
-	defs := make([]HandoffDefinition, 0, len(a.Handoffs))
-	for _, handoff := range a.Handoffs {
-		defs = append(defs, handoff.definition())
 	}
 	return defs
 }
@@ -116,7 +95,7 @@ func (a *Agent) validate() error {
 		return &UserError{Message: fmt.Sprintf("agent %q has no model", a.Name)}
 	}
 
-	functionNames := make(map[string]struct{}, len(a.Tools)+len(a.Handoffs))
+	functionNames := make(map[string]struct{}, len(a.Tools))
 	for _, tool := range a.Tools {
 		if strings.TrimSpace(tool.Name) == "" {
 			return &UserError{Message: fmt.Sprintf("agent %q has tool with empty name", a.Name)}
@@ -129,16 +108,6 @@ func (a *Agent) validate() error {
 		}
 		functionNames[tool.Name] = struct{}{}
 	}
-	for _, handoff := range a.Handoffs {
-		if handoff.Agent == nil {
-			return &UserError{Message: fmt.Sprintf("agent %q handoff %q has no target agent", a.Name, handoff.ToolName)}
-		}
-		name := handoff.toolName()
-		if _, exists := functionNames[name]; exists {
-			return &UserError{Message: fmt.Sprintf("agent %q has duplicate function name %q", a.Name, name)}
-		}
-		functionNames[name] = struct{}{}
-	}
 	for _, guardrail := range a.InputGuardrails {
 		if guardrail.Execute == nil {
 			return &UserError{Message: fmt.Sprintf("agent %q input guardrail %q has no Execute callback", a.Name, guardrail.Name)}
@@ -150,4 +119,18 @@ func (a *Agent) validate() error {
 		}
 	}
 	return nil
+}
+
+// toFunctionToolName converts an agent name into a valid function tool name.
+func toFunctionToolName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return b.String()
 }

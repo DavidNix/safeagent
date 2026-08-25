@@ -27,16 +27,13 @@ type Tracer interface {
 	TurnStarted(ctx context.Context, agent *Agent, turn int)
 	// ModelCallEnded fires after every model invocation, successful or not.
 	ModelCallEnded(ctx context.Context, agent *Agent, req llm.ChatRequest, resp *llm.ChatResponse, err error)
-	// ToolStarted fires before a function tool invocation. Handoff calls do
-	// not fire tool events; see Handoff.
+	// ToolStarted fires before a function tool invocation.
 	ToolStarted(ctx context.Context, agent *Agent, call ToolCall)
 	// ToolEnded fires after a function tool invocation with the raw result,
 	// before any error recovery converts a failure into model-visible output.
 	ToolEnded(ctx context.Context, agent *Agent, call ToolCall, output string, err error)
-	// Handoff fires when control transfers from one agent to another.
-	Handoff(ctx context.Context, from *Agent, to *Agent)
 	// RunEnded fires once per run with the final result or error.
-	RunEnded(ctx context.Context, result *RunResult, err error)
+	RunEnded(ctx context.Context, agent *Agent, result *RunResult, err error)
 }
 
 // NoopTracer implements Tracer with no-op methods. Embed it in a custom
@@ -59,15 +56,12 @@ func (NoopTracer) ToolStarted(context.Context, *Agent, ToolCall) {}
 // ToolEnded implements Tracer.
 func (NoopTracer) ToolEnded(context.Context, *Agent, ToolCall, string, error) {}
 
-// Handoff implements Tracer.
-func (NoopTracer) Handoff(context.Context, *Agent, *Agent) {}
-
 // RunEnded implements Tracer.
-func (NoopTracer) RunEnded(context.Context, *RunResult, error) {}
+func (NoopTracer) RunEnded(context.Context, *Agent, *RunResult, error) {}
 
-// SlogTracer logs run lifecycle events to a slog.Logger: run boundaries,
-// handoffs, and tool starts at info, turns, model calls, and tool completions
-// at debug, and failures at error.
+// SlogTracer logs run lifecycle events to a slog.Logger: run boundaries and
+// tool starts at info, turns, model calls, and tool completions at debug, and
+// failures at error.
 type SlogTracer struct {
 	// IncludeSensitiveData enables logging newly generated assistant messages,
 	// reasoning traces, tool arguments, and tool outputs. Configure it before
@@ -159,19 +153,14 @@ func (t *SlogTracer) ToolEnded(ctx context.Context, agent *Agent, call ToolCall,
 	t.logger.DebugContext(ctx, "Tool completed", attrs...)
 }
 
-// Handoff implements Tracer.
-func (t *SlogTracer) Handoff(ctx context.Context, from *Agent, to *Agent) {
-	t.logger.InfoContext(ctx, "Handoff", "from", from.Name, "to", to.Name)
-}
-
 // RunEnded implements Tracer.
-func (t *SlogTracer) RunEnded(ctx context.Context, result *RunResult, err error) {
+func (t *SlogTracer) RunEnded(ctx context.Context, agent *Agent, result *RunResult, err error) {
 	if err != nil {
 		t.logger.ErrorContext(ctx, "Run failed", "error", err)
 		return
 	}
 	t.logger.InfoContext(ctx, "Run completed",
-		"agent", result.LastAgent.Name,
+		"agent", agent.Name,
 		"new_items", len(result.NewItems),
 		"requests", result.Usage.Requests,
 		"total_tokens", result.Usage.TotalTokens,

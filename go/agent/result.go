@@ -9,8 +9,6 @@ type RunResult struct {
 	NewItems []Item
 	// History is the full conversation: the run input followed by NewItems.
 	History []Item
-	// LastAgent is the agent that produced the final output.
-	LastAgent *Agent
 	// Usage is the total model usage across the run.
 	Usage Usage
 	// InputGuardrailResults are the results of the input guardrails that ran.

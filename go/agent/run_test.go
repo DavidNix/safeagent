@@ -37,7 +37,6 @@ type capturedModelRequest struct {
 	Input              []agent.Item
 	ModelSettings      agent.ModelSettings
 	Tools              []agent.ToolDefinition
-	Handoffs           []agent.HandoffDefinition
 }
 
 func (m *fakeModel) Complete(_ context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
@@ -105,14 +104,6 @@ func captureModelRequest(req llm.ChatRequest) capturedModelRequest {
 		}
 	}
 	for _, tool := range req.Tools {
-		if strings.HasPrefix(tool.Function.Name, "transfer_to_") {
-			captured.Handoffs = append(captured.Handoffs, agent.HandoffDefinition{
-				ToolName:        tool.Function.Name,
-				ToolDescription: tool.Function.Description,
-				InputSchema:     tool.Function.Parameters,
-			})
-			continue
-		}
 		captured.Tools = append(captured.Tools, agent.ToolDefinition{
 			Name:        tool.Function.Name,
 			Description: tool.Function.Description,
@@ -187,7 +178,6 @@ func TestRunner_Run(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Equal(t, "Hello!", result.FinalOutput)
-		require.Same(t, ag, result.LastAgent)
 		require.Equal(t, agent.Usage{Requests: 1, InputTokens: 10, OutputTokens: 5, TotalTokens: 15}, result.Usage)
 		require.Equal(t, []agent.Item{agent.AssistantMessage("Hello!")}, result.NewItems)
 		require.Equal(t, []agent.Item{agent.UserMessage("Hi"), agent.AssistantMessage("Hello!")}, result.History)
@@ -232,86 +222,6 @@ func TestRunner_Run(t *testing.T) {
 		require.Equal(t, "get_weather", model.requests[0].Tools[0].Name)
 		require.JSONEq(t, `{"type":"object","properties":{}}`, string(model.requests[0].Tools[0].Parameters))
 		require.Contains(t, model.requests[1].Input, agent.Item(agent.ToolOutput{CallID: "call_1", Name: "get_weather", Output: "sunny"}))
-	})
-
-	t.Run("handoff", func(t *testing.T) {
-		spanishModel := &fakeModel{responses: []fakeModelResponse{
-			{Output: []agent.Item{agent.AssistantMessage("¡Hola!")}, Usage: agent.Usage{Requests: 1}},
-		}}
-		spanish := &agent.Agent{
-			Name:               "Spanish agent",
-			Model:              spanishModel,
-			HandoffDescription: "Speaks Spanish.",
-			ModelSettings:      agent.ModelSettings{ReasoningTokenBudget: 256},
-		}
-
-		triageModel := &fakeModel{responses: []fakeModelResponse{
-			{
-				Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "transfer_to_Spanish_agent", Arguments: "{}"}},
-				Usage:  agent.Usage{Requests: 1},
-			},
-		}}
-		var handoffInput string
-		handoff := agent.HandoffTo(spanish)
-		handoff.OnHandoff = func(_ context.Context, _ *agent.RunContext, input string) error {
-			handoffInput = input
-			return nil
-		}
-		triage := &agent.Agent{
-			Name:          "Triage",
-			Model:         triageModel,
-			Handoffs:      []agent.Handoff{handoff},
-			ModelSettings: agent.ModelSettings{ReasoningTokenBudget: 64},
-		}
-
-		runner := &agent.Runner{}
-		result, err := runner.Run(t.Context(), triage, "Hola")
-
-		require.NoError(t, err)
-		require.Same(t, spanish, result.LastAgent)
-		require.Equal(t, "¡Hola!", result.FinalOutput)
-		require.Equal(t, "{}", handoffInput)
-		require.Contains(t, result.NewItems, agent.Item(agent.ToolOutput{
-			CallID: "call_1",
-			Name:   "transfer_to_Spanish_agent",
-			Output: `{"assistant":"Spanish agent"}`,
-		}))
-		require.Len(t, triageModel.requests, 1)
-		require.Equal(t, 64, triageModel.rawRequests[0].ReasoningTokenBudget)
-		require.Equal(t, "transfer_to_Spanish_agent", triageModel.requests[0].Handoffs[0].ToolName)
-		require.Equal(t,
-			"Handoff to the Spanish agent agent to handle the request. Speaks Spanish.",
-			triageModel.requests[0].Handoffs[0].ToolDescription)
-		require.Len(t, spanishModel.requests, 1)
-		require.Equal(t, 256, spanishModel.rawRequests[0].ReasoningTokenBudget)
-		require.Contains(t, spanishModel.requests[0].Input, agent.Item(agent.UserMessage("Hola")))
-	})
-
-	t.Run("multiple handoffs first wins", func(t *testing.T) {
-		first := &agent.Agent{Name: "First", Model: &fakeModel{responses: []fakeModelResponse{
-			{Output: []agent.Item{agent.AssistantMessage("first here")}},
-		}}}
-		second := &agent.Agent{Name: "Second", Model: &fakeModel{}}
-		triage := &agent.Agent{
-			Name: "Triage",
-			Model: &fakeModel{responses: []fakeModelResponse{
-				{Output: []agent.Item{
-					agent.ToolCall{ID: "call_1", Name: "transfer_to_First", Arguments: "{}"},
-					agent.ToolCall{ID: "call_2", Name: "transfer_to_Second", Arguments: "{}"},
-				}},
-			}},
-			Handoffs: []agent.Handoff{agent.HandoffTo(first), agent.HandoffTo(second)},
-		}
-
-		result, err := agent.Run(t.Context(), triage, "hello")
-
-		require.NoError(t, err)
-		require.Same(t, first, result.LastAgent)
-		require.Contains(t, result.NewItems, agent.Item(agent.ToolOutput{
-			CallID: "call_2",
-			Name:   "transfer_to_Second",
-			Output: "Multiple handoffs detected, ignoring this one.",
-		}))
 	})
 
 	t.Run("dynamic instructions", func(t *testing.T) {
@@ -658,34 +568,6 @@ func TestRunner_Run(t *testing.T) {
 		}, tracer.log())
 	})
 
-	t.Run("tracer handoff event", func(t *testing.T) {
-		spanish := &agent.Agent{Name: "Spanish agent", Model: &fakeModel{responses: []fakeModelResponse{
-			{Output: []agent.Item{agent.AssistantMessage("¡Hola!")}},
-		}}}
-		triage := &agent.Agent{
-			Name: "Triage",
-			Model: &fakeModel{responses: []fakeModelResponse{
-				{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "transfer_to_Spanish_agent", Arguments: "{}"}}},
-			}},
-			Handoffs: []agent.Handoff{agent.HandoffTo(spanish)},
-		}
-
-		tracer := &recordingTracer{}
-		runner := &agent.Runner{Tracer: tracer}
-		_, err := runner.Run(t.Context(), triage, "Hola")
-
-		require.NoError(t, err)
-		require.Equal(t, []string{
-			"run_started:Triage",
-			"turn_started:1",
-			"model_call_ended",
-			"handoff:Triage->Spanish agent",
-			"turn_started:2",
-			"model_call_ended",
-			"run_ended",
-		}, tracer.log())
-	})
-
 	t.Run("tracer run ended with error", func(t *testing.T) {
 		ag := &agent.Agent{Name: "assistant", Model: &fakeModel{}}
 
@@ -847,11 +729,7 @@ func TestRunner_Run(t *testing.T) {
 			{name: "nil tool callback", ag: &agent.Agent{Name: "assistant", Model: model, Tools: []agent.Tool{{Name: "broken"}}}, err: `agent "assistant" tool "broken" has no OnInvoke callback`},
 			{name: "nil input guardrail callback", ag: &agent.Agent{Name: "assistant", Model: model, InputGuardrails: []agent.InputGuardrail{{Name: "broken"}}}, err: `agent "assistant" input guardrail "broken" has no Execute callback`},
 			{name: "nil output guardrail callback", ag: &agent.Agent{Name: "assistant", Model: model, OutputGuardrails: []agent.OutputGuardrail{{Name: "broken"}}}, err: `agent "assistant" output guardrail "broken" has no Execute callback`},
-			{name: "nil handoff agent", ag: &agent.Agent{Name: "assistant", Model: model, Handoffs: []agent.Handoff{{ToolName: "transfer"}}}, err: `agent "assistant" handoff "transfer" has no target agent`},
 			{name: "duplicate tool names", ag: &agent.Agent{Name: "assistant", Model: model, Tools: []agent.Tool{loopTool(), loopTool()}}, err: `agent "assistant" has duplicate function name "loop"`},
-			{name: "duplicate handoff names", ag: &agent.Agent{Name: "assistant", Model: model, Handoffs: []agent.Handoff{{Agent: &agent.Agent{Name: "first"}, ToolName: "transfer"}, {Agent: &agent.Agent{Name: "second"}, ToolName: "transfer"}}}, err: `agent "assistant" has duplicate function name "transfer"`},
-			{name: "generated handoff collision", ag: &agent.Agent{Name: "assistant", Model: model, Handoffs: []agent.Handoff{agent.HandoffTo(&agent.Agent{Name: "Sales US"}), agent.HandoffTo(&agent.Agent{Name: "Sales@US"})}}, err: `agent "assistant" has duplicate function name "transfer_to_Sales_US"`},
-			{name: "tool and handoff collision", ag: &agent.Agent{Name: "assistant", Model: model, Tools: []agent.Tool{loopTool()}, Handoffs: []agent.Handoff{{Agent: &agent.Agent{Name: "target"}, ToolName: "loop"}}}, err: `agent "assistant" has duplicate function name "loop"`},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -861,36 +739,6 @@ func TestRunner_Run(t *testing.T) {
 				require.ErrorAs(t, err, &userErr)
 			})
 		}
-	})
-
-	t.Run("mixed tool and handoff calls are rejected before execution", func(t *testing.T) {
-		var toolCalled bool
-		var handoffCalled bool
-		target := &agent.Agent{Name: "target", Model: &fakeModel{}}
-		handoff := agent.HandoffTo(target)
-		handoff.OnHandoff = func(_ context.Context, _ *agent.RunContext, _ string) error {
-			handoffCalled = true
-			return nil
-		}
-		model := &fakeModel{responses: []fakeModelResponse{{Output: []agent.Item{
-			agent.ToolCall{ID: "call_1", Name: "loop", Arguments: "{}"},
-			agent.ToolCall{ID: "call_2", Name: "transfer_to_target", Arguments: "{}"},
-		}}}}
-		ag := &agent.Agent{
-			Name:  "assistant",
-			Model: model,
-			Tools: []agent.Tool{{Name: "loop", OnInvoke: func(_ context.Context, _ *agent.RunContext, _ string) (string, error) {
-				toolCalled = true
-				return "ok", nil
-			}}},
-			Handoffs: []agent.Handoff{handoff},
-		}
-
-		_, err := agent.Run(t.Context(), ag, "Hi")
-
-		require.EqualError(t, err, `model behavior error: response mixed tool calls with a handoff`)
-		require.False(t, toolCalled)
-		require.False(t, handoffCalled)
 	})
 
 	t.Run("nil agent", func(t *testing.T) {
@@ -1101,11 +949,7 @@ func (t *recordingTracer) ToolEnded(_ context.Context, _ *agent.Agent, call agen
 	t.record("tool_ended:" + call.Name)
 }
 
-func (t *recordingTracer) Handoff(_ context.Context, from *agent.Agent, to *agent.Agent) {
-	t.record(fmt.Sprintf("handoff:%s->%s", from.Name, to.Name))
-}
-
-func (t *recordingTracer) RunEnded(_ context.Context, _ *agent.RunResult, err error) {
+func (t *recordingTracer) RunEnded(_ context.Context, _ *agent.Agent, _ *agent.RunResult, err error) {
 	switch err {
 	case nil:
 		t.record("run_ended")

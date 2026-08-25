@@ -1,7 +1,7 @@
 # agent
 
 A Go port of the core runtime of the [OpenAI Agents SDK](https://github.com/openai/openai-agents-js)
-(`@openai/agents-core`): agents with instructions, function tools, handoffs,
+(`@openai/agents-core`): agents with instructions, function tools,
 guardrails, and a run loop that drives a model until a final output.
 
 The `agent` package is provider-agnostic. The top-level `llm` package provides
@@ -54,14 +54,12 @@ result, err := runner.Run(ctx, assistant, "hello")
 ## The run loop
 
 One **turn** is one model invocation. Each turn the runner sends the system
-instructions, the full item history, and the agent's tools and handoffs to
-the model, then acts on the response:
+instructions, the full item history, and the agent's tools to the model, then
+acts on the response:
 
 - **Tool calls** → every named tool is invoked (concurrently when the model
   issues several calls), outputs are appended to the history, and the loop
   continues.
-- **A handoff call** → control transfers to the target agent, which continues
-  the same run with the same history.
 - **A plain assistant message** → the run is final. Output guardrails run,
   and `RunResult` is returned.
 
@@ -71,7 +69,7 @@ the model, then acts on the response:
 ## Tools
 
 A tool is a name, a JSON schema, and a Go function. Its name is required and
-must be unique across the agent's tools and resolved handoff names:
+must be unique across the agent's tools:
 
 ```go
 weather := agent.Tool{
@@ -110,30 +108,9 @@ context is never converted into tool output; it always propagates.
 
 ## Multi-agent coordination
 
-Three patterns are supported, and loops are possible in all of them.
+Two patterns are supported, and loops are possible in both.
 
-### 1. Handoffs (peer-to-peer transfer)
-
-An agent's `Handoffs` are presented to the model as `transfer_to_<name>`
-tools. When the model calls one, the run loop swaps the active agent and
-continues with the full history. Cycles are allowed — wire mutual references
-after construction:
-
-```go
-triage := &agent.Agent{Name: "Triage", Model: m, Instructions: "Route the user."}
-billing := &agent.Agent{Name: "Billing", Model: m, HandoffDescription: "Handles invoices."}
-
-triage.Handoffs = []agent.Handoff{agent.HandoffTo(billing)}
-billing.Handoffs = []agent.Handoff{agent.HandoffTo(triage)} // loop back
-```
-
-Every transfer consumes a turn, so `MaxTurns` bounds handoff ping-pong. If a
-response contains several handoff calls, the first wins and the rest receive
-rejection outputs. `Handoff.OnHandoff` runs before control transfers;
-`ToolName`, `ToolDescription`, and `InputSchema` override the defaults.
-`RunResult.LastAgent` reports which agent finished the run.
-
-### 2. Agent-as-tool (orchestrator)
+### 1. Agent-as-tool (orchestrator)
 
 `Agent.AsTool` wraps an agent in a function tool. The parent agent keeps
 control, can invoke sub-agents repeatedly across turns — in parallel when the
@@ -151,11 +128,11 @@ orchestrator := &agent.Agent{
 }
 ```
 
-### 3. Deterministic loops in your own code
+### 2. Deterministic loops in your own code
 
 `Runner.RunItems` accepts a full item history, and `RunResult` exposes
-`History`, `NewItems`, and `LastAgent` — so evaluator-optimizer style loops
-need no framework support:
+`History` and `NewItems` — so evaluator-optimizer style loops need no
+framework support:
 
 ```go
 history := []agent.Item{agent.UserMessage(draftRequest)}
@@ -176,9 +153,6 @@ for range maxRounds {
   agent-as-tool references (A calls B, B calls A) are turn-bounded per level
   but not depth-bounded. Add a depth guard via `Runner.Context` if you build
   cyclic tool graphs.
-- **Handoffs carry the entire history, unfiltered.** The JS SDK's handoff
-  `inputFilter` was not ported, so long multi-hop runs grow context
-  monotonically.
 
 ## Guardrails
 
@@ -202,7 +176,7 @@ if errors.As(err, &tripwire) {
 ```
 
 Note: guardrails only run for the agent that starts (input) or finishes
-(output) the run — not for every agent along a handoff chain.
+(output) the run.
 
 ## Dynamic instructions and model settings
 
@@ -261,16 +235,15 @@ A forced `ToolChoice` is a one-shot constraint: once an agent has executed
 tool calls in a run, any `ToolChoice` other than `"none"` is dropped from
 subsequent requests so the model can produce a final answer — otherwise a
 `"required"` or named tool choice would force tool calls every turn until
-`MaxTurns`. Tracking is per-agent, so a handoff target's own forced choice is
-still honored on its first call. Set `Agent.DisableToolChoiceReset` to opt
-out (mirrors the JS SDK's `resetToolChoice`).
+`MaxTurns`. Set `Agent.DisableToolChoiceReset` to opt out (mirrors the JS
+SDK's `resetToolChoice`).
 
 ## Results, usage, and errors
 
 `RunResult` carries `FinalOutput`, `NewItems` (everything generated),
-`History` (input + generated), `LastAgent`, aggregated `Usage` (requests and
-token counts across all model calls, including nested agent-as-tool runs),
-and the guardrail results.
+`History` (input + generated), aggregated `Usage` (requests and token counts
+across all model calls, including nested agent-as-tool runs), and the
+guardrail results.
 
 Failures are typed — match with `errors.As`: `*MaxTurnsExceededError`,
 `*ModelBehaviorError` (e.g. the model called a nonexistent tool),
@@ -283,7 +256,7 @@ model).
 Inject an optional `Tracer` via `Runner.Tracer` to observe the run lifecycle:
 `RunStarted`, `TurnStarted`, `ModelCallEnded`, `ToolStarted`/`ToolEnded`
 (these two fire from parallel goroutines — implementations must be
-concurrency-safe), `Handoff`, and `RunEnded`. `ToolEnded` reports the raw
+concurrency-safe), and `RunEnded`. `ToolEnded` reports the raw
 invocation result before error recovery rewrites it for the model. The
 tracer propagates to nested runs started by `Agent.AsTool`.
 
@@ -333,7 +306,7 @@ type Model interface {
 }
 ```
 
-Script a fake that returns tool calls, handoffs, or messages and assert on
+Script a fake that returns tool calls or messages and assert on
 the requests it received (see `run_test.go` for a reference implementation).
 Any backend — a different vendor API, a local model, a rules engine — plugs
 in the same way.
@@ -457,7 +430,7 @@ assistant.ModelSettings.ReasoningTokenBudget = 256
 ```
 
 The runner copies this value to `llm.ChatRequest.ReasoningTokenBudget` on every
-turn. Handoff targets and agents used as tools use their own `ModelSettings`.
+turn. Agents used as tools use their own `ModelSettings`.
 
 Effort support varies by provider:
 
@@ -478,8 +451,7 @@ dialect-less client.
 
 ## Not ported (yet)
 
-Streaming, sessions/memory, MCP servers, structured output types, handoff
-input filters, `toolUseBehavior` (stop-on-first-tool and friends),
-human-in-the-loop interruptions, OpenAI dashboard trace export, and the
-Responses API transport. The `Model` interface is the seam for most of
-these.
+Streaming, sessions/memory, MCP servers, structured output types,
+`toolUseBehavior` (stop-on-first-tool and friends), human-in-the-loop
+interruptions, OpenAI dashboard trace export, and the Responses API transport.
+The `Model` interface is the seam for most of these.

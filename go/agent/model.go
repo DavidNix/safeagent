@@ -15,13 +15,6 @@ type ToolDefinition struct {
 	Strict      bool
 }
 
-// HandoffDefinition is the serialized form of a handoff sent to the model.
-type HandoffDefinition struct {
-	ToolName        string
-	ToolDescription string
-	InputSchema     json.RawMessage
-}
-
 // Model is the agent call-site interface for an OpenAI-compatible Chat
 // Completions model.
 type Model interface {

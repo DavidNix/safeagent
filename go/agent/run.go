@@ -52,7 +52,7 @@ func (r *Runner) RunItems(ctx context.Context, agent *Agent, input []Item) (*Run
 	}
 	tracer.RunStarted(ctx, agent, input)
 	result, err := r.runItems(ctx, tracer, agent, input)
-	tracer.RunEnded(ctx, result, err)
+	tracer.RunEnded(ctx, agent, result, err)
 	return result, err
 }
 
@@ -64,65 +64,59 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 	rc := &RunContext{Context: r.Context, tracer: tracer}
 	history := make([]Item, len(input))
 	copy(history, input)
-	result := &RunResult{LastAgent: agent}
-	current := agent
-	usedTools := make(map[*Agent]bool)
+	result := &RunResult{}
+	usedTools := false
 
-	inputResults, err := runInputGuardrails(ctx, rc, current, input)
+	inputResults, err := runInputGuardrails(ctx, rc, agent, input)
 	result.InputGuardrailResults = inputResults
 	if err != nil {
 		return nil, err
 	}
 
 	for turn := 1; turn <= maxTurns; turn++ {
-		tracer.TurnStarted(ctx, current, turn)
-		if err := current.validate(); err != nil {
+		tracer.TurnStarted(ctx, agent, turn)
+		if err := agent.validate(); err != nil {
 			return nil, err
 		}
-		instructions, err := current.resolveInstructions(ctx, rc)
+		instructions, err := agent.resolveInstructions(ctx, rc)
 		if err != nil {
 			return nil, err
 		}
-		settings := current.ModelSettings
-		if !current.DisableToolChoiceReset && usedTools[current] && settings.ToolChoice != "none" {
+		settings := agent.ModelSettings
+		if !agent.DisableToolChoiceReset && usedTools && settings.ToolChoice != "none" {
 			settings.ToolChoice = ""
 		}
-		req := buildChatRequest(instructions, history, settings, current.toolDefinitions(), current.handoffDefinitions())
-		resp, err := current.Model.Complete(ctx, req)
+		req := buildChatRequest(instructions, history, settings, agent.toolDefinitions())
+		resp, err := agent.Model.Complete(ctx, req)
 		if err != nil {
-			tracer.ModelCallEnded(ctx, current, req, resp, err)
-			return nil, fmt.Errorf("model response for agent %q: %w", current.Name, err)
+			tracer.ModelCallEnded(ctx, agent, req, resp, err)
+			return nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
 		}
 		output, usage, err := parseChatResponse(resp)
-		tracer.ModelCallEnded(ctx, current, req, resp, err)
+		tracer.ModelCallEnded(ctx, agent, req, resp, err)
 		if err != nil {
-			return nil, fmt.Errorf("model response for agent %q: %w", current.Name, err)
+			return nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
 		}
 		rc.AddUsage(usage)
 		history = append(history, output...)
 		result.NewItems = append(result.NewItems, output...)
 
-		next, outputs, err := processTurn(ctx, rc, tracer, current, output)
+		outputs, err := processTurn(ctx, rc, tracer, agent, output)
 		if err != nil {
 			return nil, err
 		}
 		if len(outputs) > 0 {
-			usedTools[current] = true
+			usedTools = true
 		}
 		history = append(history, outputs...)
 		result.NewItems = append(result.NewItems, outputs...)
-		if next != nil {
-			current = next
-			result.LastAgent = current
-			continue
-		}
 		if len(outputs) > 0 {
 			continue
 		}
 
 		result.FinalOutput = lastAssistantText(output)
 		result.History = history
-		outputResults, err := runOutputGuardrails(ctx, rc, current, result.FinalOutput)
+		outputResults, err := runOutputGuardrails(ctx, rc, agent, result.FinalOutput)
 		result.OutputGuardrailResults = outputResults
 		if err != nil {
 			return nil, err
@@ -133,10 +127,10 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 	return nil, &MaxTurnsExceededError{MaxTurns: maxTurns}
 }
 
-func buildChatRequest(instructions string, input []Item, settings ModelSettings, tools []ToolDefinition, handoffs []HandoffDefinition) llm.ChatRequest {
+func buildChatRequest(instructions string, input []Item, settings ModelSettings, tools []ToolDefinition) llm.ChatRequest {
 	return llm.ChatRequest{
 		Messages:             buildChatMessages(instructions, input),
-		Tools:                buildChatTools(tools, handoffs),
+		Tools:                buildChatTools(tools),
 		RequestTimeout:       settings.RequestTimeout,
 		Temperature:          settings.Temperature,
 		TopP:                 settings.TopP,
@@ -182,8 +176,8 @@ func buildChatMessages(instructions string, input []Item) []llm.ChatMessage {
 	return messages
 }
 
-func buildChatTools(tools []ToolDefinition, handoffs []HandoffDefinition) []llm.ChatTool {
-	chatTools := make([]llm.ChatTool, 0, len(tools)+len(handoffs))
+func buildChatTools(tools []ToolDefinition) []llm.ChatTool {
+	chatTools := make([]llm.ChatTool, 0, len(tools))
 	for _, tool := range tools {
 		chatTools = append(chatTools, llm.ChatTool{
 			Type: "function",
@@ -192,16 +186,6 @@ func buildChatTools(tools []ToolDefinition, handoffs []HandoffDefinition) []llm.
 				Description: tool.Description,
 				Parameters:  tool.Parameters,
 				Strict:      tool.Strict,
-			},
-		})
-	}
-	for _, handoff := range handoffs {
-		chatTools = append(chatTools, llm.ChatTool{
-			Type: "function",
-			Function: llm.ChatFunctionDefinition{
-				Name:        handoff.ToolName,
-				Description: handoff.ToolDescription,
-				Parameters:  handoff.InputSchema,
 			},
 		})
 	}
@@ -273,45 +257,23 @@ type pendingToolCall struct {
 	tool Tool
 }
 
-// processTurn executes the tool calls in a model response. It returns the
-// next agent when a handoff triggered and the tool output items to append to
-// the history. Empty outputs and a nil next agent mean the turn is final.
-func processTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, output []Item) (*Agent, []Item, error) {
+// processTurn executes the tool calls in a model response. It returns the tool
+// output items to append to the history. Empty outputs mean the turn is final.
+func processTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, output []Item) ([]Item, error) {
 	var pending []pendingToolCall
-	var handoff *Handoff
-	var handoffCall ToolCall
-	var rejectedHandoffs []Item
-	var hasToolCall bool
 
 	for _, item := range output {
 		call, ok := item.(ToolCall)
 		if !ok {
 			continue
 		}
-		if h, found := agent.handoffByToolName(call.Name); found {
-			if handoff == nil {
-				handoff = &h
-				handoffCall = call
-				continue
-			}
-			rejectedHandoffs = append(rejectedHandoffs, ToolOutput{
-				CallID: call.ID,
-				Name:   call.Name,
-				Output: "Multiple handoffs detected, ignoring this one.",
-			})
-			continue
-		}
 		tool, found := agent.toolByName(call.Name)
 		if !found {
-			return nil, nil, &ModelBehaviorError{
+			return nil, &ModelBehaviorError{
 				Message: fmt.Sprintf("tool %q not found on agent %q", call.Name, agent.Name),
 			}
 		}
-		hasToolCall = true
 		pending = append(pending, pendingToolCall{call: call, tool: tool})
-	}
-	if handoff != nil && hasToolCall {
-		return nil, nil, &ModelBehaviorError{Message: "response mixed tool calls with a handoff"}
 	}
 
 	toolOutputs := make([]Item, len(pending))
@@ -332,25 +294,10 @@ func processTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agen
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	outputs := append(toolOutputs, rejectedHandoffs...)
-	if handoff == nil {
-		return nil, outputs, nil
-	}
-	if handoff.OnHandoff != nil {
-		if err := handoff.OnHandoff(ctx, rc, handoffCall.Arguments); err != nil {
-			return nil, nil, fmt.Errorf("handoff to agent %q: %w", handoff.Agent.Name, err)
-		}
-	}
-	tracer.Handoff(ctx, agent, handoff.Agent)
-	outputs = append(outputs, ToolOutput{
-		CallID: handoffCall.ID,
-		Name:   handoffCall.Name,
-		Output: fmt.Sprintf(`{"assistant":%q}`, handoff.Agent.Name),
-	})
-	return handoff.Agent, outputs, nil
+	return toolOutputs, nil
 }
 
 // invokeTool runs a single tool invocation, enforcing Tool.Timeout when set.

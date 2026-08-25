@@ -131,34 +131,6 @@ func ExampleTool() {
 	// 2
 }
 
-func ExampleHandoffTo() {
-	spanish := &agent.Agent{
-		Name: "spanish",
-		Model: modelFunc(func(_ context.Context, _ llm.ChatRequest) (*llm.ChatResponse, error) {
-			return textResponse("Hola, ¿en qué puedo ayudarte?"), nil
-		}),
-	}
-	triage := &agent.Agent{
-		Name:     "triage",
-		Handoffs: []agent.Handoff{agent.HandoffTo(spanish)},
-		Model: modelFunc(func(_ context.Context, _ llm.ChatRequest) (*llm.ChatResponse, error) {
-			return toolResponse("handoff-1", "transfer_to_spanish", `{}`), nil
-		}),
-	}
-
-	result, err := agent.Run(context.Background(), triage, "Necesito ayuda.")
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	fmt.Println(result.LastAgent.Name)
-	fmt.Println(result.FinalOutput)
-
-	// Output:
-	// spanish
-	// Hola, ¿en qué puedo ayudarte?
-}
-
 func ExampleAgent_AsTool() {
 	summarizer := &agent.Agent{
 		Name: "summarizer",
