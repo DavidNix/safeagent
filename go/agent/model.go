@@ -21,3 +21,11 @@ type Model interface {
 	// Complete returns a single Chat Completions response for the request.
 	Complete(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error)
 }
+
+// ContextWindowModel is an optional capability for a Model that can report its
+// maximum context window in tokens. The base Model interface does not require
+// it so agents remain compatible with models that cannot discover the limit.
+type ContextWindowModel interface {
+	// ContextWindow returns the model's maximum context window in tokens.
+	ContextWindow(ctx context.Context) (int, error)
+}

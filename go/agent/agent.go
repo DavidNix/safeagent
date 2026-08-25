@@ -20,6 +20,10 @@ type Agent struct {
 	InstructionsFunc func(ctx context.Context, rc *RunContext, agent *Agent) (string, error)
 	// Model produces responses for the agent.
 	Model Model
+	// ContextWindow overrides the model's discovered context window in tokens.
+	// Zero discovers the limit from the model when it supports ContextWindowModel;
+	// a positive value takes precedence over discovery.
+	ContextWindow int
 	// ModelSettings tunes model request and generation parameters.
 	ModelSettings ModelSettings
 	// Tools are the function tools available to the model.
