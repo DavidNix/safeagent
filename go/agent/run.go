@@ -22,8 +22,8 @@ type Runner struct {
 	// DefaultCompactionThreshold; explicit values must be greater than zero and
 	// less than one.
 	CompactionThreshold float64
-	// DisableCompaction disables proactive compaction discovery and summary
-	// rewrites for this run.
+	// DisableCompaction disables proactive compaction and reactive overflow
+	// recovery for this run.
 	DisableCompaction bool
 	// Context is an arbitrary value passed to tools and guardrails via
 	// RunContext.
@@ -82,6 +82,9 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 	copy(history, input)
 	result := &RunResult{}
 	usedTools := false
+	// recovered bounds reactive overflow recovery to once per run rather than
+	// once per turn.
+	recovered := false
 
 	inputResults, err := runInputGuardrails(ctx, rc, agent, input)
 	result.InputGuardrailResults = inputResults
@@ -110,7 +113,7 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 			history = newHistory
 			result.NewItems = append(result.NewItems, summaryItem)
 		}
-		output, usage, reactiveSummary, newHistory, err := r.completeTurn(ctx, rc, tracer, agent, instructions, history, settings)
+		output, usage, reactiveSummary, newHistory, err := r.completeTurn(ctx, rc, tracer, agent, instructions, history, settings, &recovered)
 		if err != nil {
 			return nil, err
 		}
@@ -150,24 +153,29 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 
 // completeTurn performs the turn's normal model call, tracing each model
 // invocation. When the call fails with a context overflow and compaction is
-// enabled, it compacts the removable prefix once and retries the exact failed
-// turn once, recording the reactive summary. It returns the final parsed output
+// enabled and the run-scoped recovery budget is still available, it compacts the
+// removable prefix once and retries the exact failed turn once, recording the
+// reactive summary and consuming the budget. It returns the final parsed output
 // and usage, the reactive summary item to append to NewItems, and the effective
 // history (rewritten when reactive compaction succeeded).
-func (r *Runner) completeTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, instructions string, history []Item, settings ModelSettings) ([]Item, Usage, Item, []Item, error) {
+func (r *Runner) completeTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, instructions string, history []Item, settings ModelSettings, recovered *bool) ([]Item, Usage, Item, []Item, error) {
 	req := buildChatRequest(instructions, history, settings, agent.toolDefinitions())
 	resp, err := agent.Model.Complete(ctx, req)
 	var reactiveSummary Item
 	if err != nil {
 		tracer.ModelCallEnded(ctx, agent, req, resp, err)
-		var overflow *llm.ContextOverflowError
-		if r.DisableCompaction || !errors.As(err, &overflow) {
+		if r.DisableCompaction || *recovered {
+			return nil, Usage{}, nil, history, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+		}
+		overflow := terminalOverflow(err)
+		if overflow == nil {
 			return nil, Usage{}, nil, history, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
 		}
 		newHistory, summary, retryReq, retryResp, recErr := r.recoverOverflow(ctx, rc, tracer, agent, instructions, history, settings, overflow)
 		if recErr != nil {
 			return nil, Usage{}, nil, history, recErr
 		}
+		*recovered = true
 		reactiveSummary = summary
 		history = newHistory
 		req = retryReq
@@ -186,8 +194,9 @@ func (r *Runner) completeTurn(ctx context.Context, rc *RunContext, tracer Tracer
 // rewritten effective history, the reactive summary item, and the retried
 // response for the caller to parse and trace. On a bounded failure it returns
 // the original first overflow when no prefix is removable, the summary call
-// overflows, or the retry overflows; a non-overflow summary or retry failure is
-// returned as that operation's failure.
+// terminal-branch overflows, or the retry terminal-branch overflows; a
+// non-overflow terminal summary or retry failure is returned as that
+// operation's failure.
 func (r *Runner) recoverOverflow(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, instructions string, history []Item, settings ModelSettings, firstOverflow error) ([]Item, Item, llm.ChatRequest, *llm.ChatResponse, error) {
 	window, ok := resolveContextWindow(ctx, agent)
 	if !ok {
@@ -210,7 +219,7 @@ func (r *Runner) recoverOverflow(ctx context.Context, rc *RunContext, tracer Tra
 	resp, err := agent.Model.Complete(ctx, summaryReq)
 	if err != nil {
 		tracer.ModelCallEnded(ctx, agent, summaryReq, resp, err)
-		if isContextOverflow(err) {
+		if terminalOverflow(err) != nil {
 			return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, firstOverflow)
 		}
 		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
@@ -235,7 +244,7 @@ func (r *Runner) recoverOverflow(ctx context.Context, rc *RunContext, tracer Tra
 	retryResp, err := agent.Model.Complete(ctx, retryReq)
 	if err != nil {
 		tracer.ModelCallEnded(ctx, agent, retryReq, retryResp, err)
-		if isContextOverflow(err) {
+		if terminalOverflow(err) != nil {
 			return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, firstOverflow)
 		}
 		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
@@ -243,11 +252,37 @@ func (r *Runner) recoverOverflow(ctx context.Context, rc *RunContext, tracer Tra
 	return newHistory, summary, retryReq, retryResp, nil
 }
 
-// isContextOverflow reports whether err's chain contains a
-// *llm.ContextOverflowError.
-func isContextOverflow(err error) bool {
-	var overflow *llm.ContextOverflowError
-	return errors.As(err, &overflow)
+// terminalOverflow returns the *llm.ContextOverflowError reached by following
+// err's terminal branch, or nil when that branch is not an overflow. Ordinary
+// single-error wrappers (such as fmt.Errorf %w) are followed normally; an
+// aggregate (errors.Join) is followed only along its last non-nil branch,
+// matching provider-attempt ordering so an earlier provider's overflow cannot
+// override a terminal non-overflow.
+func terminalOverflow(err error) *llm.ContextOverflowError {
+	for err != nil {
+		if ov, ok := err.(*llm.ContextOverflowError); ok {
+			return ov
+		}
+		switch u := err.(type) {
+		case interface{ Unwrap() []error }:
+			err = lastNonNil(u.Unwrap())
+		case interface{ Unwrap() error }:
+			err = u.Unwrap()
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// lastNonNil returns the last non-nil error in errs, or nil if all are nil.
+func lastNonNil(errs []error) error {
+	for i := len(errs) - 1; i >= 0; i-- {
+		if errs[i] != nil {
+			return errs[i]
+		}
+	}
+	return nil
 }
 
 func buildChatRequest(instructions string, input []Item, settings ModelSettings, tools []ToolDefinition) llm.ChatRequest {

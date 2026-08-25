@@ -4,13 +4,13 @@ package agent
 type RunResult struct {
 	// FinalOutput is the text of the final assistant message.
 	FinalOutput string
-	// NewItems are the items generated during the run: model output, tool
-	// outputs, and any CompactionSummary produced by proactive compaction, in
-	// order.
+	// NewItems are the items generated during the run in chronological order:
+	// model output, tool outputs, and any proactive or reactive
+	// CompactionSummary.
 	NewItems []Item
-	// History is the effective conversation for continuing the run: the run
-	// input (or a CompactionSummary that replaced an older prefix) followed by
-	// NewItems.
+	// History is the effective conversation for continuing the run. It is not
+	// always the run input followed by NewItems: a later reactive rewrite
+	// supersedes prior effective context while NewItems stays chronological.
 	History []Item
 	// Usage is the total model usage across the run.
 	Usage Usage

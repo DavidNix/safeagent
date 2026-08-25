@@ -479,10 +479,12 @@ func positiveContextWindow(info ModelInfo) int {
 }
 
 var (
-	// inputLengthPattern matches vLLM's "Input length N exceeds ... M" overflow
-	// structure, including the direct "Input length N exceeds context length M"
-	// form. Both numbers are required so ordinary mentions stay unclassified.
-	inputLengthPattern = regexp.MustCompile(`(?i)input length \d+.* exceeds .+ \d+`)
+	// inputLengthPattern matches vLLM's "Input length N exceeds context length M"
+	// overflow structure, including the canonical "Input length N exceeds the
+	// maximum context length of M" form. It requires the context-length wording
+	// and both numeric values so unrelated messages such as upload limits stay
+	// unclassified.
+	inputLengthPattern = regexp.MustCompile(`(?i)input length \d+ exceeds .*context length (?:of )?\d+`)
 	// maxContextPattern matches vLLM's complete canonical overflow messages that
 	// state a numeric maximum context length and a numeric requested or observed
 	// token count.

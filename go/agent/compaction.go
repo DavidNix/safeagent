@@ -33,10 +33,10 @@ const (
 	compactionProbeQuestion = "What did we do so far?"
 )
 
-// CompactionSummary is an effective history produced by proactive compaction.
-// It belongs to the user-visible conversation context, never the system
-// instruction: when serialized it becomes a user probe question followed by an
-// assistant message carrying Content.
+// CompactionSummary is an effective history produced by compaction (proactive
+// or reactive recovery). It belongs to the user-visible conversation context,
+// never the system instruction: when serialized it becomes a user probe
+// question followed by an assistant message carrying Content.
 type CompactionSummary struct {
 	Content string
 }
