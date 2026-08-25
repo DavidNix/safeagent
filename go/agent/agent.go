@@ -55,7 +55,12 @@ func (a *Agent) AsTool(name, description string) Tool {
 			if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 				return "", fmt.Errorf("parse input for agent tool %q: %w", toolName, err)
 			}
-			runner := &Runner{Context: rc.Context, Tracer: rc.tracer}
+			runner := &Runner{
+				Context:             rc.Context,
+				Tracer:              rc.tracer,
+				DisableCompaction:   rc.DisableCompaction,
+				CompactionThreshold: rc.CompactionThreshold,
+			}
 			result, err := runner.Run(ctx, a, args.Input)
 			if err != nil {
 				return "", fmt.Errorf("run agent %q as tool: %w", a.Name, err)

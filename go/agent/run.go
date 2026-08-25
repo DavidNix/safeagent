@@ -72,7 +72,12 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 	if err := validateCompactionThreshold(r.CompactionThreshold); err != nil {
 		return nil, err
 	}
-	rc := &RunContext{Context: r.Context, tracer: tracer}
+	rc := &RunContext{
+		Context:             r.Context,
+		tracer:              tracer,
+		DisableCompaction:   r.DisableCompaction,
+		CompactionThreshold: r.CompactionThreshold,
+	}
 	history := make([]Item, len(input))
 	copy(history, input)
 	result := &RunResult{}
@@ -105,18 +110,14 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 			history = newHistory
 			result.NewItems = append(result.NewItems, summaryItem)
 		}
-		req := buildChatRequest(instructions, history, settings, agent.toolDefinitions())
-		resp, err := agent.Model.Complete(ctx, req)
+		output, usage, reactiveSummary, history, err := r.completeTurn(ctx, rc, tracer, agent, instructions, history, settings)
 		if err != nil {
-			tracer.ModelCallEnded(ctx, agent, req, resp, err)
-			return nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
-		}
-		output, usage, err := parseChatResponse(resp)
-		tracer.ModelCallEnded(ctx, agent, req, resp, err)
-		if err != nil {
-			return nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+			return nil, err
 		}
 		rc.AddUsage(usage)
+		if reactiveSummary != nil {
+			result.NewItems = append(result.NewItems, reactiveSummary)
+		}
 		history = append(history, output...)
 		result.NewItems = append(result.NewItems, output...)
 
@@ -144,6 +145,108 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 		return result, nil
 	}
 	return nil, &MaxTurnsExceededError{MaxTurns: maxTurns}
+}
+
+// completeTurn performs the turn's normal model call, tracing each model
+// invocation. When the call fails with a context overflow and compaction is
+// enabled, it compacts the removable prefix once and retries the exact failed
+// turn once, recording the reactive summary. It returns the final parsed output
+// and usage, the reactive summary item to append to NewItems, and the effective
+// history (rewritten when reactive compaction succeeded).
+func (r *Runner) completeTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, instructions string, history []Item, settings ModelSettings) ([]Item, Usage, Item, []Item, error) {
+	req := buildChatRequest(instructions, history, settings, agent.toolDefinitions())
+	resp, err := agent.Model.Complete(ctx, req)
+	var reactiveSummary Item
+	if err != nil {
+		tracer.ModelCallEnded(ctx, agent, req, resp, err)
+		var overflow *llm.ContextOverflowError
+		if r.DisableCompaction || !errors.As(err, &overflow) {
+			return nil, Usage{}, nil, history, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+		}
+		newHistory, summary, retryReq, retryResp, recErr := r.recoverOverflow(ctx, rc, tracer, agent, instructions, history, settings, overflow)
+		if recErr != nil {
+			return nil, Usage{}, nil, history, recErr
+		}
+		reactiveSummary = summary
+		history = newHistory
+		req = retryReq
+		resp = retryResp
+	}
+	output, usage, err := parseChatResponse(resp)
+	tracer.ModelCallEnded(ctx, agent, req, resp, err)
+	if err != nil {
+		return nil, Usage{}, reactiveSummary, history, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	}
+	return output, usage, reactiveSummary, history, nil
+}
+
+// recoverOverflow compacts the removable prefix once and retries the exact
+// failed normal turn once after a context overflow. On success it returns the
+// rewritten effective history, the reactive summary item, and the retried
+// response for the caller to parse and trace. On a bounded failure it returns
+// the original first overflow when no prefix is removable, the summary call
+// overflows, or the retry overflows; a non-overflow summary or retry failure is
+// returned as that operation's failure.
+func (r *Runner) recoverOverflow(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, instructions string, history []Item, settings ModelSettings, firstOverflow error) ([]Item, Item, llm.ChatRequest, *llm.ChatResponse, error) {
+	window, ok := resolveContextWindow(ctx, agent)
+	if !ok {
+		window = compactionTailBudgetMin
+	}
+	prefix, tail, ok := selectCompaction(history, window)
+	if !ok {
+		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, firstOverflow)
+	}
+
+	summaryReq := llm.ChatRequest{
+		Messages:             buildSummaryRequest(prefix),
+		RequestTimeout:       settings.RequestTimeout,
+		Temperature:          settings.Temperature,
+		TopP:                 settings.TopP,
+		MaxTokens:            settings.MaxTokens,
+		ReasoningTokenBudget: settings.ReasoningTokenBudget,
+		ParallelToolCalls:    settings.ParallelToolCalls,
+	}
+	resp, err := agent.Model.Complete(ctx, summaryReq)
+	if err != nil {
+		tracer.ModelCallEnded(ctx, agent, summaryReq, resp, err)
+		if isContextOverflow(err) {
+			return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, firstOverflow)
+		}
+		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	}
+	output, usage, err := parseChatResponse(resp)
+	tracer.ModelCallEnded(ctx, agent, summaryReq, resp, err)
+	if err != nil {
+		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	}
+	summaryText, err := assistantContent(output)
+	if err != nil {
+		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	}
+	rc.AddUsage(usage)
+
+	summary := CompactionSummary{Content: summaryText}
+	newHistory := make([]Item, 0, len(tail)+1)
+	newHistory = append(newHistory, summary)
+	newHistory = append(newHistory, tail...)
+
+	retryReq := buildChatRequest(instructions, newHistory, settings, agent.toolDefinitions())
+	retryResp, err := agent.Model.Complete(ctx, retryReq)
+	if err != nil {
+		tracer.ModelCallEnded(ctx, agent, retryReq, retryResp, err)
+		if isContextOverflow(err) {
+			return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, firstOverflow)
+		}
+		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	}
+	return newHistory, summary, retryReq, retryResp, nil
+}
+
+// isContextOverflow reports whether err's chain contains a
+// *llm.ContextOverflowError.
+func isContextOverflow(err error) bool {
+	var overflow *llm.ContextOverflowError
+	return errors.As(err, &overflow)
 }
 
 func buildChatRequest(instructions string, input []Item, settings ModelSettings, tools []ToolDefinition) llm.ChatRequest {
