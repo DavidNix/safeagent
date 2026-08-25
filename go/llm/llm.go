@@ -489,13 +489,19 @@ var (
 	// state a numeric maximum context length and a numeric requested or observed
 	// token count.
 	maxContextPattern = regexp.MustCompile(`(?is)maximum context length is \d+ tokens?.+(?:you requested|your messages resulted in) \d+ tokens?`)
+	// maxModelLenPattern matches vLLM's max-model overflow structure that names a
+	// numeric prompt length and a numeric maximum model length, either as
+	// max_model_len or as "maximum model length". It requires both numeric
+	// values and the exact max-model wording so unrelated prompt/upload limits
+	// and messages omitting a count stay unclassified.
+	maxModelLenPattern = regexp.MustCompile(`(?i)(?:engine )?prompt length \d+ exceeds (?:the )?(?:max_model_len|maximum model length) \d+`)
 )
 
 // overflowMessage reports whether a vLLM message matches a strict overflow
 // structure. Patterns are deliberately narrow and require both a numeric
 // maximum and a numeric requested or observed count.
 func overflowMessage(message string) bool {
-	return inputLengthPattern.MatchString(message) || maxContextPattern.MatchString(message)
+	return inputLengthPattern.MatchString(message) || maxContextPattern.MatchString(message) || maxModelLenPattern.MatchString(message)
 }
 
 // classifyOverflow wraps a 400 StatusError as a ContextOverflowError when the
