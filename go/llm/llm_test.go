@@ -964,6 +964,22 @@ func TestClient_Complete(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
 	})
 
+	t.Run("vllm upload limit message is not overflow", func(t *testing.T) {
+		server := rawJSONServer(t, http.StatusBadRequest, `{"error":{"message":"Input length 5000 bytes exceeds upload limit 4096"}}`)
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+		// "exceeds upload limit" is unrelated to context length and must not
+		// be classified as a context overflow.
+		var overflow *llm.ContextOverflowError
+		require.False(t, errors.As(err, &overflow))
+		var statusErr *llm.StatusError
+		require.ErrorAs(t, err, &statusErr)
+		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	})
+
 	t.Run("vllm complete canonical overflow messages return typed error", func(t *testing.T) {
 		messages := []string{
 			"This model's maximum context length is 4096 tokens. However, you requested 5000 tokens.",

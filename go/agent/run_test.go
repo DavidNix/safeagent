@@ -1455,7 +1455,7 @@ func TestRunner_Run(t *testing.T) {
 		require.Equal(t, agent.Usage{Requests: 2, InputTokens: 29, OutputTokens: 10, TotalTokens: 39}, result.Usage)
 	})
 
-	t.Run("unknown context still performs reactive recovery", func(t *testing.T) {
+	t.Run("unknown context uses the minimum tail budget for reactive compaction", func(t *testing.T) {
 		model := &windowModel{fakeModel: &fakeModel{}, err: errors.New("no window")}
 		model.responses = []fakeModelResponse{
 			{Err: overflowErr()},
@@ -1465,33 +1465,48 @@ func TestRunner_Run(t *testing.T) {
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
 		runner := &agent.Runner{MaxTurns: 1}
 
-		result, err := runner.RunItems(t.Context(), ag, reactiveInput())
+		input := []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage("a0"),
+			agent.UserMessage("u1"),
+			// The immediately preceding turn alone crosses the 2,000-token
+			// minimum tail budget but would fit a materially larger one.
+			agent.AssistantMessage(strings.Repeat("x", 8200)),
+			agent.UserMessage("u2"),
+		}
+
+		result, err := runner.RunItems(t.Context(), ag, input)
 
 		require.NoError(t, err)
 		require.Equal(t, "final", result.FinalOutput)
 		require.Len(t, model.requests, 3)
 		require.GreaterOrEqual(t, model.calls, 1, "window discovery was attempted")
+		// Under the minimum budget the preceding turn cannot be retained in the
+		// tail, so it must have been summarized; an arbitrary larger budget
+		// would have kept it instead.
+		require.Contains(t, summaryConversation(t, model.requests[1]), agent.Item(agent.AssistantMessage(strings.Repeat("x", 8200))))
 	})
 
 	t.Run("disable compaction returns first overflow without recovery", func(t *testing.T) {
+		firstOverflow := newOverflowErr("first overflow")
 		model := &windowModel{fakeModel: &fakeModel{}, window: 2000}
 		model.responses = []fakeModelResponse{
-			{Err: overflowErr()},
+			{Err: firstOverflow},
 		}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
 		runner := &agent.Runner{MaxTurns: 1, DisableCompaction: true}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
-		var overflow *llm.ContextOverflowError
-		require.ErrorAs(t, err, &overflow)
+		require.ErrorIs(t, err, firstOverflow)
 		require.Len(t, model.requests, 1)
 		require.Equal(t, 0, model.calls, "disabled compaction must skip window discovery")
 	})
 
 	t.Run("no removable prefix returns first overflow after one call", func(t *testing.T) {
+		firstOverflow := newOverflowErr("first overflow")
 		model := &fakeModel{responses: []fakeModelResponse{
-			{Err: overflowErr()},
+			{Err: firstOverflow},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
 		runner := &agent.Runner{MaxTurns: 1}
@@ -1503,40 +1518,59 @@ func TestRunner_Run(t *testing.T) {
 			agent.UserMessage("u1"),
 		})
 
-		var overflow *llm.ContextOverflowError
-		require.ErrorAs(t, err, &overflow)
+		require.ErrorIs(t, err, firstOverflow)
 		require.Len(t, model.requests, 1)
 	})
 
 	t.Run("summary overflow returns first overflow after two calls", func(t *testing.T) {
+		firstOverflow := newOverflowErr("first overflow")
+		laterOverflow := newOverflowErr("summary overflow")
 		model := &fakeModel{responses: []fakeModelResponse{
-			{Err: overflowErr()},
-			{Err: overflowErr()},
+			{Err: firstOverflow},
+			{Err: laterOverflow},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
 		runner := &agent.Runner{MaxTurns: 1}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
-		var overflow *llm.ContextOverflowError
-		require.ErrorAs(t, err, &overflow)
+		require.ErrorIs(t, err, firstOverflow)
+		require.NotErrorIs(t, err, laterOverflow)
 		require.Len(t, model.requests, 2)
 	})
 
 	t.Run("retry overflow returns first overflow after three calls without looping", func(t *testing.T) {
+		firstOverflow := newOverflowErr("first overflow")
+		laterOverflow := newOverflowErr("retry overflow")
 		model := &fakeModel{responses: []fakeModelResponse{
-			{Err: overflowErr()},
+			{Err: firstOverflow},
 			{Output: []agent.Item{agent.AssistantMessage("summary")}},
-			{Err: overflowErr()},
+			{Err: laterOverflow},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
 		runner := &agent.Runner{MaxTurns: 1}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
-		var overflow *llm.ContextOverflowError
-		require.ErrorAs(t, err, &overflow)
+		require.ErrorIs(t, err, firstOverflow)
+		require.NotErrorIs(t, err, laterOverflow)
 		require.Len(t, model.requests, 3)
+	})
+
+	t.Run("non-overflow summary failure is returned rather than the first overflow", func(t *testing.T) {
+		firstOverflow := newOverflowErr("first overflow")
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Err: firstOverflow},
+			{Err: errors.New("summary boom")},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
+
+		require.EqualError(t, err, `model response for agent "assistant": summary boom`)
+		require.NotErrorIs(t, err, firstOverflow)
+		require.Len(t, model.requests, 2)
 	})
 
 	t.Run("non-overflow retry failure is returned rather than the first overflow", func(t *testing.T) {
@@ -1553,6 +1587,142 @@ func TestRunner_Run(t *testing.T) {
 		require.EqualError(t, err, `model response for agent "assistant": retry boom`)
 		require.NotErrorIs(t, err, overflowErr())
 		require.Len(t, model.requests, 3)
+	})
+
+	t.Run("reactive recovery is bounded once per run across turns", func(t *testing.T) {
+		firstOverflow := newOverflowErr("first overflow")
+		secondOverflow := newOverflowErr("second overflow")
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Err: firstOverflow}, // turn 1 normal call overflows
+			{Output: []agent.Item{agent.AssistantMessage("summary1")}},                          // turn 1 summary
+			{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "loop", Arguments: "{}"}}}, // turn 1 retry uses a tool
+			{Err: secondOverflow}, // turn 2 normal call overflows again
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, Tools: []agent.Tool{loopTool()}}
+		runner := &agent.Runner{MaxTurns: 2}
+
+		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
+
+		// Recovery is bounded at the run level: the second turn's overflow is
+		// returned as-is rather than summarized and retried a second time.
+		require.ErrorIs(t, err, secondOverflow)
+		require.NotErrorIs(t, err, firstOverflow)
+		require.Len(t, model.requests, 4)
+	})
+
+	t.Run("joined provider error with terminal non-overflow is not recovered", func(t *testing.T) {
+		primaryOverflow := newOverflowErr("primary overflow")
+		terminalErr := errors.New("terminal provider failure")
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Err: errors.Join(primaryOverflow, terminalErr)},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
+
+		// errors.Join keeps the branches ordered; only the terminal branch's
+		// type governs overflow classification, so recovery is skipped.
+		require.ErrorIs(t, err, terminalErr)
+		require.Len(t, model.requests, 1)
+	})
+
+	t.Run("joined provider error with terminal overflow recovers", func(t *testing.T) {
+		primaryErr := errors.New("primary provider failure")
+		terminalOverflow := newOverflowErr("terminal overflow")
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Err: errors.Join(primaryErr, terminalOverflow)},
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		result, err := runner.RunItems(t.Context(), ag, reactiveInput())
+
+		require.NoError(t, err)
+		require.Equal(t, "final", result.FinalOutput)
+		require.Len(t, model.requests, 3)
+	})
+
+	t.Run("joined summary error with terminal non-overflow returns that failure", func(t *testing.T) {
+		firstOverflow := newOverflowErr("first overflow")
+		summaryTerminal := errors.New("summary provider failure")
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Err: firstOverflow},
+			{Err: errors.Join(newOverflowErr("summary overflow"), summaryTerminal)},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
+
+		require.ErrorIs(t, err, summaryTerminal)
+		require.NotErrorIs(t, err, firstOverflow)
+		require.Len(t, model.requests, 2)
+	})
+
+	t.Run("joined retry error with terminal non-overflow returns that failure", func(t *testing.T) {
+		firstOverflow := newOverflowErr("first overflow")
+		retryTerminal := errors.New("retry provider failure")
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Err: firstOverflow},
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Err: errors.Join(newOverflowErr("retry overflow"), retryTerminal)},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
+
+		require.ErrorIs(t, err, retryTerminal)
+		require.NotErrorIs(t, err, firstOverflow)
+		require.Len(t, model.requests, 3)
+	})
+
+	t.Run("tracer records both model calls when summary overflow ends recovery", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Err: overflowErr()},
+			{Err: overflowErr()},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		tracer := &recordingTracer{}
+		runner := &agent.Runner{MaxTurns: 1, Tracer: tracer}
+
+		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
+
+		var overflow *llm.ContextOverflowError
+		require.ErrorAs(t, err, &overflow)
+		require.Equal(t, []string{
+			"run_started:assistant",
+			"turn_started:1",
+			"model_call_ended",
+			"model_call_ended",
+			"run_ended_error",
+		}, tracer.log())
+	})
+
+	t.Run("tracer records all three model calls when retry fails without overflow", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Err: overflowErr()},
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Err: errors.New("retry boom")},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		tracer := &recordingTracer{}
+		runner := &agent.Runner{MaxTurns: 1, Tracer: tracer}
+
+		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
+
+		require.EqualError(t, err, `model response for agent "assistant": retry boom`)
+		require.Equal(t, []string{
+			"run_started:assistant",
+			"turn_started:1",
+			"model_call_ended",
+			"model_call_ended",
+			"model_call_ended",
+			"run_ended_error",
+		}, tracer.log())
 	})
 
 	t.Run("tracer emits one model call ended per recovery attempt", func(t *testing.T) {
@@ -1844,6 +2014,30 @@ func TestAgent_AsTool(t *testing.T) {
 		require.GreaterOrEqual(t, innerModel.calls, 1, "inherited compaction threshold must keep child discovery active")
 	})
 
+	t.Run("child inherits parent compaction threshold directly", func(t *testing.T) {
+		var capturedThreshold float64
+		inner := &agent.Agent{
+			Name:  "Child",
+			Model: &fakeModel{responses: []fakeModelResponse{{Output: []agent.Item{agent.AssistantMessage("child reply")}}}},
+			InstructionsFunc: func(_ context.Context, rc *agent.RunContext, _ *agent.Agent) (string, error) {
+				capturedThreshold = rc.CompactionThreshold
+				return "child instructions", nil
+			},
+		}
+
+		outerModel := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "Child", Arguments: `{"input":"child input"}`}}},
+			{Output: []agent.Item{agent.AssistantMessage("done")}},
+		}}
+		outer := &agent.Agent{Name: "Parent", Model: outerModel, Tools: []agent.Tool{inner.AsTool("", "Run child")}}
+
+		result, err := (&agent.Runner{CompactionThreshold: 0.1}).Run(t.Context(), outer, "trigger")
+
+		require.NoError(t, err)
+		require.Equal(t, "done", result.FinalOutput)
+		require.Equal(t, 0.1, capturedThreshold)
+	})
+
 	t.Run("child inherits runner context and tracer", func(t *testing.T) {
 		var childContext any
 		childTool := agent.Tool{
@@ -1966,6 +2160,12 @@ func reactiveInput() []agent.Item {
 // provider-reported overflow in fakeModel responses.
 func overflowErr() error {
 	return &llm.ContextOverflowError{Err: errors.New("context overflow")}
+}
+
+// newOverflowErr returns a distinct *llm.ContextOverflowError carrying the
+// given message so tests can assert error identity across a recovery attempt.
+func newOverflowErr(message string) error {
+	return &llm.ContextOverflowError{Err: errors.New(message)}
 }
 
 // toolOutputTruncationMarker mirrors the production truncation marker so tests
