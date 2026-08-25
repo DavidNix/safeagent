@@ -438,6 +438,7 @@ func (c *Client) Models(ctx context.Context) (*ModelsResponse, error) {
 // ContextWindow returns the configured model's maximum context window in
 // tokens, discovered through the Models API. Successful positive results are
 // cached; transient discovery failures are not, so a later call can succeed.
+// Concurrent discoveries converge on a single published value.
 func (c *Client) ContextWindow(ctx context.Context) (int, error) {
 	c.contextWindowMu.Lock()
 	cached := c.contextWindow
@@ -459,7 +460,11 @@ func (c *Client) ContextWindow(ctx context.Context) (int, error) {
 			return 0, fmt.Errorf("model %q has no context window metadata", c.model)
 		}
 		c.contextWindowMu.Lock()
-		c.contextWindow = window
+		if c.contextWindow > 0 {
+			window = c.contextWindow
+		} else {
+			c.contextWindow = window
+		}
 		c.contextWindowMu.Unlock()
 		return window, nil
 	}
@@ -473,35 +478,59 @@ func positiveContextWindow(info ModelInfo) int {
 	return info.MaxModelLen
 }
 
-// vllmOverflowPattern matches vLLM's narrow overflow message structure. It
-// deliberately ignores ordinary 400s that merely mention context length.
-var vllmOverflowPattern = regexp.MustCompile(`(?i)input length .+ exceeds .+ context length`)
+var (
+	// inputLengthPattern matches vLLM's "Input length N exceeds ... M" overflow
+	// structure. Both numbers are required so ordinary mentions stay unclassified.
+	inputLengthPattern = regexp.MustCompile(`(?i)input length \d+ .* exceeds .+ \d+`)
+	// maxContextPattern matches vLLM's complete canonical overflow messages that
+	// state a numeric maximum context length and a numeric requested or observed
+	// token count.
+	maxContextPattern = regexp.MustCompile(`(?is)maximum context length is \d+ tokens?.+(?:you requested|your messages resulted in) \d+ tokens?`)
+)
+
+// overflowMessage reports whether a vLLM message matches a strict overflow
+// structure. Patterns are deliberately narrow and require both a numeric
+// maximum and a numeric requested or observed count.
+func overflowMessage(message string) bool {
+	return inputLengthPattern.MatchString(message) || maxContextPattern.MatchString(message)
+}
 
 // classifyOverflow wraps a 400 StatusError as a ContextOverflowError when the
-// provider body indicates the input exceeded the model's context window.
-// Structured OpenRouter metadata takes precedence over the legacy error code,
-// which takes precedence over the narrow vLLM message structure.
+// provider indicates the input exceeded the model's context window. Structured
+// OpenRouter metadata is authoritative when present; otherwise the legacy error
+// code and, for JSON bodies, error.message are considered in order. Raw-body
+// matching applies only to non-JSON responses so overflow-like text echoed in
+// auxiliary JSON fields is ignored.
 func classifyOverflow(statusErr *StatusError) error {
 	if statusErr.StatusCode != http.StatusBadRequest {
 		return statusErr
 	}
+	body := statusErr.Body
 	var payload struct {
 		Error struct {
 			Code     json.RawMessage `json:"code"`
 			Metadata struct {
-				ErrorType string `json:"error_type"`
+				ErrorType *string `json:"error_type"`
 			} `json:"metadata"`
+			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(statusErr.Body), &payload); err == nil {
-		switch {
-		case payload.Error.Metadata.ErrorType == "context_length_exceeded":
-			return &ContextOverflowError{Err: statusErr}
-		case string(payload.Error.Code) == `"context_length_exceeded"`:
+	if err := json.Unmarshal([]byte(body), &payload); err == nil {
+		if payload.Error.Metadata.ErrorType != nil {
+			if *payload.Error.Metadata.ErrorType == "context_length_exceeded" {
+				return &ContextOverflowError{Err: statusErr}
+			}
+			return statusErr
+		}
+		if string(payload.Error.Code) == `"context_length_exceeded"` {
 			return &ContextOverflowError{Err: statusErr}
 		}
+		if overflowMessage(payload.Error.Message) {
+			return &ContextOverflowError{Err: statusErr}
+		}
+		return statusErr
 	}
-	if vllmOverflowPattern.MatchString(statusErr.Body) {
+	if overflowMessage(body) {
 		return &ContextOverflowError{Err: statusErr}
 	}
 	return statusErr

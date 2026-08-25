@@ -939,6 +939,68 @@ func TestClient_Complete(t *testing.T) {
 		require.ErrorAs(t, err, &overflow)
 	})
 
+	t.Run("vllm complete canonical overflow messages return typed error", func(t *testing.T) {
+		messages := []string{
+			"This model's maximum context length is 4096 tokens. However, you requested 5000 tokens.",
+			"This model's maximum context length is 4096 tokens. However, your messages resulted in 5000 tokens.",
+		}
+		for _, message := range messages {
+			t.Run(message, func(t *testing.T) {
+				body := `{"error":{"message":"` + message + `"}}`
+				server := rawJSONServer(t, http.StatusBadRequest, body)
+				t.Cleanup(server.Close)
+				client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+				_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+				var overflow *llm.ContextOverflowError
+				require.ErrorAs(t, err, &overflow)
+			})
+		}
+	})
+
+	t.Run("vllm canonical message without requested count is not overflow", func(t *testing.T) {
+		server := rawJSONServer(t, http.StatusBadRequest, `{"error":{"message":"This model's maximum context length is 4096 tokens."}}`)
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+		var overflow *llm.ContextOverflowError
+		require.False(t, errors.As(err, &overflow))
+		var statusErr *llm.StatusError
+		require.ErrorAs(t, err, &statusErr)
+		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	})
+
+	t.Run("structured error type overrides conflicting legacy code and message", func(t *testing.T) {
+		server := rawJSONServer(t, http.StatusBadRequest, `{"error":{"metadata":{"error_type":"server_error"},"code":"context_length_exceeded","message":"Input length 5000 exceeds the maximum context length of 4096"}}`)
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+		var overflow *llm.ContextOverflowError
+		require.False(t, errors.As(err, &overflow))
+		var statusErr *llm.StatusError
+		require.ErrorAs(t, err, &statusErr)
+		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	})
+
+	t.Run("auxiliary json text containing overflow phrase is not classified", func(t *testing.T) {
+		server := rawJSONServer(t, http.StatusBadRequest, `{"error":{"message":"unrelated failure","echoed_input":"This model's maximum context length is 4096 tokens. However, you requested 5000 tokens"}}`)
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+		var overflow *llm.ContextOverflowError
+		require.False(t, errors.As(err, &overflow))
+		var statusErr *llm.StatusError
+		require.ErrorAs(t, err, &statusErr)
+		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	})
+
 	t.Run("unrelated bad request is not overflow", func(t *testing.T) {
 		server := rawJSONServer(t, http.StatusBadRequest, `{"error":{"message":"invalid prompt"}}`)
 		t.Cleanup(server.Close)
@@ -1187,6 +1249,53 @@ func TestClient_ContextWindow(t *testing.T) {
 		require.Equal(t, 4096, window)
 
 		require.Equal(t, int32(2), hits.Load())
+	})
+
+	t.Run("concurrent discoveries converge on one published value", func(t *testing.T) {
+		var requests atomic.Int32
+		arrived := make(chan struct{}, 2)
+		both := make(chan struct{})
+		go func() {
+			<-arrived
+			<-arrived
+			close(both)
+		}()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := requests.Add(1)
+			arrived <- struct{}{}
+			<-both
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"gpt-test","context_length":4096}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"gpt-test","context_length":8192}]}`))
+		}))
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		type result struct {
+			window int
+			err    error
+		}
+		results := make(chan result, 2)
+		for range 2 {
+			go func() {
+				window, err := client.ContextWindow(t.Context())
+				results <- result{window: window, err: err}
+			}()
+		}
+		first := <-results
+		second := <-results
+		require.NoError(t, first.err)
+		require.NoError(t, second.err)
+		require.Equal(t, first.window, second.window)
+		require.Contains(t, []int{4096, 8192}, first.window)
+
+		window, err := client.ContextWindow(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, first.window, window)
+		require.Equal(t, int32(2), requests.Load())
 	})
 
 	t.Run("client satisfies agent context window model capability", func(t *testing.T) {
