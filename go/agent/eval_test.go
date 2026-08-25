@@ -25,6 +25,11 @@ const (
 	evalBeginMarker   = "SAFEAGENT_EVAL_BEGIN"
 	evalEndMarker     = "SAFEAGENT_EVAL_END"
 	evalCaseTimeout   = 5 * time.Minute
+	// evalMaxTokens caps each model completion so live setup/summary responses
+	// finish without the provider truncating at "length". 512 was too small for
+	// the exact_paths_errors setup under the live model; 1024 is the stable
+	// harness budget.
+	evalMaxTokens = 1024
 )
 
 // evalFixtures is the parsed form of testdata/eval_cases.json.
@@ -157,7 +162,7 @@ func runEvalCase(t *testing.T, client *llm.Client, modelName string, tc evalCase
 	t.Helper()
 
 	temperature := 0.0
-	maxTokens := 512
+	maxTokens := evalMaxTokens
 	ag := &agent.Agent{
 		Name:          tc.Name,
 		Instructions:  tc.Instructions,
