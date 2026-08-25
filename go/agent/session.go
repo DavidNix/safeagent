@@ -42,11 +42,18 @@ func (s *Session) Run(ctx context.Context, input string) (*RunResult, error) {
 	}
 	defer s.end()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	history := s.snapshot()
 	history = append(history, UserMessage(input))
 
 	result, err := s.runner.RunItems(ctx, s.agent, history)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	s.commit(result.History)

@@ -135,6 +135,37 @@ func TestSession_Run(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("already-canceled call never commits history", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("first")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Model: model}
+		sess := (&agent.Runner{}).NewSession(ag)
+
+		// Establish a baseline of committed history.
+		_, err := sess.Run(t.Context(), "first")
+		require.NoError(t, err)
+
+		// A canceled call must not commit even though the model returns
+		// success without observing cancellation.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = sess.Run(ctx, "second")
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, []agent.Item{agent.UserMessage("first"), agent.AssistantMessage("first")}, sess.History())
+
+		// A later call can proceed after the canceled call cleans up.
+		model.responses = []fakeModelResponse{{Output: []agent.Item{agent.AssistantMessage("second")}}}
+		_, err = sess.Run(t.Context(), "third")
+		require.NoError(t, err)
+		require.Equal(t, []agent.Item{
+			agent.UserMessage("first"),
+			agent.AssistantMessage("first"),
+			agent.UserMessage("third"),
+			agent.AssistantMessage("second"),
+		}, sess.History())
+	})
+
 	t.Run("model failure preserves committed history", func(t *testing.T) {
 		model := &fakeModel{responses: []fakeModelResponse{
 			{Output: []agent.Item{agent.AssistantMessage("hello")}},
