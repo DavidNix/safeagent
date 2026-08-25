@@ -68,12 +68,12 @@ func TestSession_Run(t *testing.T) {
 
 	t.Run("session commits and reuses effective compacted history", func(t *testing.T) {
 		model := &fakeModel{responses: []fakeModelResponse{
-			{Output: []agent.Item{agent.AssistantMessage("first reply")}},  // run 1 normal
-			{Output: []agent.Item{agent.AssistantMessage("second reply")}}, // run 2 normal
+			{Output: []agent.Item{agent.AssistantMessage("first reply")}},             // run 1 normal
+			{Output: []agent.Item{agent.AssistantMessage("second reply")}},            // run 2 normal
 			{Output: []agent.Item{agent.AssistantMessage(strings.Repeat("a", 8000))}}, // run 3 normal
-			{Output: []agent.Item{agent.AssistantMessage("summary four")}},  // run 4 summary
-			{Output: []agent.Item{agent.AssistantMessage("fourth final")}},  // run 4 normal
-			{Output: []agent.Item{agent.AssistantMessage("fifth final")}},   // run 5 normal
+			{Output: []agent.Item{agent.AssistantMessage("summary four")}},            // run 4 summary
+			{Output: []agent.Item{agent.AssistantMessage("fourth final")}},            // run 4 normal
+			{Output: []agent.Item{agent.AssistantMessage("fifth final")}},             // run 5 normal
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
 		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
@@ -298,6 +298,64 @@ func TestSession_Run(t *testing.T) {
 		require.EqualError(t, err, `tool "explode" failed: kaboom`)
 
 		require.Equal(t, []agent.Item{agent.UserMessage("first"), agent.AssistantMessage("hello")}, sess.History())
+	})
+	t.Run("reactive retry overflow preserves committed history", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("r1")}},
+			{Output: []agent.Item{agent.AssistantMessage("r2")}},
+			{Err: overflowErr()}, // run 3 normal call overflows
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Err: overflowErr()}, // run 3 retry overflows
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
+
+		_, err := sess.Run(t.Context(), "first")
+		require.NoError(t, err)
+		_, err = sess.Run(t.Context(), "second")
+		require.NoError(t, err)
+
+		baseline := sess.History()
+		require.Equal(t, []agent.Item{
+			agent.UserMessage("first"),
+			agent.AssistantMessage("r1"),
+			agent.UserMessage("second"),
+			agent.AssistantMessage("r2"),
+		}, baseline)
+
+		// Run 3: normal call overflows, summary succeeds, retry overflows. The
+		// failed run must not commit the summary or any partial state.
+		_, err = sess.Run(t.Context(), "third")
+		var overflow *llm.ContextOverflowError
+		require.ErrorAs(t, err, &overflow)
+		require.Len(t, model.requests, 5)
+
+		require.Equal(t, baseline, sess.History())
+	})
+
+	t.Run("reactive summary overflow preserves committed history", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("r1")}},
+			{Output: []agent.Item{agent.AssistantMessage("r2")}},
+			{Err: overflowErr()}, // run 3 normal call overflows
+			{Err: overflowErr()}, // run 3 summary overflows
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
+
+		_, err := sess.Run(t.Context(), "first")
+		require.NoError(t, err)
+		_, err = sess.Run(t.Context(), "second")
+		require.NoError(t, err)
+
+		baseline := sess.History()
+
+		_, err = sess.Run(t.Context(), "third")
+		var overflow *llm.ContextOverflowError
+		require.ErrorAs(t, err, &overflow)
+		require.Len(t, model.requests, 4)
+
+		require.Equal(t, baseline, sess.History())
 	})
 }
 
