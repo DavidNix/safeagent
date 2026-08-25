@@ -278,8 +278,8 @@ func buildSummaryPrompt(prefix []Item) string {
 	b.WriteString("## Relevant Files\n- \n\n")
 	b.WriteString("Rules:\n")
 	b.WriteString("- Use terse bullet points.\n")
-	b.WriteString("- Preserve exact paths, commands, errors, and identifiers.\n")
-	b.WriteString("- Preserve facts that are still true and remove stale facts.\n")
+	b.WriteString("- Preserve exact paths, commands, errors, and identifiers (preserve still-true facts).\n")
+	b.WriteString("- Remove stale facts.\n")
 	b.WriteString("- Do not mention compaction or summarization.\n")
 	if prior != "" {
 		b.WriteString("\n<previous-summary>\n")
