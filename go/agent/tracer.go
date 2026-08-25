@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"unicode/utf8"
 
@@ -64,11 +65,12 @@ func (NoopTracer) RunEnded(context.Context, *Agent, *RunResult, error) {}
 // failures at error.
 type SlogTracer struct {
 	// IncludeSensitiveData enables logging newly generated assistant messages,
-	// reasoning traces, tool arguments, and tool outputs. Configure it before
-	// starting a run.
+	// reasoning traces, tool arguments, tool outputs, and error details.
+	// Configure it before starting a run.
 	IncludeSensitiveData bool
 	// MaxContentBytes limits each logged assistant message, reasoning trace,
-	// and tool output. Zero or a negative value disables truncation.
+	// tool output, and error detail. Zero or a negative value disables
+	// truncation.
 	MaxContentBytes int
 	logger          *slog.Logger
 }
@@ -88,6 +90,18 @@ func appendContent(attrs []any, key, content string, maxBytes int) []any {
 		end--
 	}
 	return append(attrs, key, content[:end], key+"_truncated", true)
+}
+
+// errorAttrs builds the attributes for a failed event record. It always adds a
+// safe error_class naming the concrete error type, and only attaches the error
+// text when IncludeSensitiveData is enabled, capped at MaxContentBytes so
+// provider bodies and tool secrets never reach default logs.
+func (t *SlogTracer) errorAttrs(attrs []any, err error) []any {
+	attrs = append(attrs, "error_class", fmt.Sprintf("%T", err))
+	if !t.IncludeSensitiveData {
+		return attrs
+	}
+	return appendContent(attrs, "error", err.Error(), t.MaxContentBytes)
 }
 
 // RunStarted implements Tracer.
@@ -117,7 +131,7 @@ func (t *SlogTracer) ModelCallEnded(ctx context.Context, agent *Agent, _ llm.Cha
 		}
 	}
 	if err != nil {
-		attrs = append(attrs, "error", err)
+		attrs = t.errorAttrs(attrs, err)
 		t.logger.ErrorContext(ctx, "Model call failed", attrs...)
 		return
 	}
@@ -145,7 +159,7 @@ func (t *SlogTracer) ToolEnded(ctx context.Context, agent *Agent, call ToolCall,
 		attrs = appendContent(attrs, "output", output, t.MaxContentBytes)
 	}
 	if err != nil {
-		attrs = append(attrs, "error", err)
+		attrs = t.errorAttrs(attrs, err)
 		t.logger.ErrorContext(ctx, "Tool failed", attrs...)
 		return
 	}
@@ -156,7 +170,7 @@ func (t *SlogTracer) ToolEnded(ctx context.Context, agent *Agent, call ToolCall,
 // RunEnded implements Tracer.
 func (t *SlogTracer) RunEnded(ctx context.Context, agent *Agent, result *RunResult, err error) {
 	if err != nil {
-		t.logger.ErrorContext(ctx, "Run failed", "error", err)
+		t.logger.ErrorContext(ctx, "Run failed", t.errorAttrs([]any{"agent", agent.Name}, err)...)
 		return
 	}
 	t.logger.InfoContext(ctx, "Run completed",
