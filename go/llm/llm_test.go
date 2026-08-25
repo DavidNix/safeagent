@@ -1070,6 +1070,78 @@ func TestClient_Complete(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
 	})
 
+	t.Run("vllm engine prompt length overflow returns typed error wrapping status", func(t *testing.T) {
+		server := rawJSONServer(t, http.StatusBadRequest, `{"error":{"message":"The engine prompt length 1327246 exceeds the max_model_len 131072"}}`)
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+		var overflow *llm.ContextOverflowError
+		require.ErrorAs(t, err, &overflow)
+		var statusErr *llm.StatusError
+		require.ErrorAs(t, overflow, &statusErr)
+		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	})
+
+	t.Run("vllm prompt length exceeds model length overflow returns typed error wrapping status", func(t *testing.T) {
+		server := rawJSONServer(t, http.StatusBadRequest, `{"error":{"message":"prompt length 200000 exceeds maximum model length 131072"}}`)
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+		var overflow *llm.ContextOverflowError
+		require.ErrorAs(t, err, &overflow)
+		var statusErr *llm.StatusError
+		require.ErrorAs(t, overflow, &statusErr)
+		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	})
+
+	t.Run("vllm raw body engine prompt length overflow returns typed error", func(t *testing.T) {
+		server := rawJSONServer(t, http.StatusBadRequest, `The engine prompt length 1327246 exceeds the max_model_len 131072`)
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+		var overflow *llm.ContextOverflowError
+		require.ErrorAs(t, err, &overflow)
+		var statusErr *llm.StatusError
+		require.ErrorAs(t, overflow, &statusErr)
+		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	})
+
+	t.Run("vllm engine prompt length without numeric limits is not overflow", func(t *testing.T) {
+		server := rawJSONServer(t, http.StatusBadRequest, `{"error":{"message":"The engine prompt length exceeds the max_model_len"}}`)
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+		var overflow *llm.ContextOverflowError
+		require.False(t, errors.As(err, &overflow))
+		var statusErr *llm.StatusError
+		require.ErrorAs(t, err, &statusErr)
+		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	})
+
+	t.Run("vllm prompt upload length message is not overflow", func(t *testing.T) {
+		server := rawJSONServer(t, http.StatusBadRequest, `{"error":{"message":"prompt length 200000 exceeds the max upload prompt length 131072"}}`)
+		t.Cleanup(server.Close)
+		client := llm.NewClient("gpt-test", llm.WithBaseURL(server.URL))
+
+		_, err := client.Complete(t.Context(), llm.ChatRequest{Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}}})
+
+		// The upload-length wording is unrelated to the context window and must
+		// not be classified as a context overflow.
+		var overflow *llm.ContextOverflowError
+		require.False(t, errors.As(err, &overflow))
+		var statusErr *llm.StatusError
+		require.ErrorAs(t, err, &statusErr)
+		require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	})
+
 	t.Run("response body close error is ignored", func(t *testing.T) {
 		closeErr := errors.New("close boom")
 		client := llm.NewClient("gpt-test", llm.WithHTTPClient(&http.Client{

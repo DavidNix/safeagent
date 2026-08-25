@@ -197,6 +197,26 @@ func TestSession_Run(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("model cancelling the context right before success is not committed", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		model := &cancelBeforeRespondModel{cancel: cancel}
+		model.resp = chatResponseFromItems(fakeModelResponse{Output: []agent.Item{agent.AssistantMessage("first")}})
+		ag := &agent.Agent{Name: "assistant", Model: model}
+		sess := (&agent.Runner{}).NewSession(ag)
+
+		_, err := sess.Run(ctx, "first")
+
+		require.ErrorIs(t, err, context.Canceled)
+		// The model reported success, but the run was cancelled right after the
+		// model call, so nothing is committed.
+		require.Empty(t, sess.History())
+
+		// The cancelled run cleaned up the busy state; a later run proceeds.
+		model.resp = chatResponseFromItems(fakeModelResponse{Output: []agent.Item{agent.AssistantMessage("second")}})
+		_, err = sess.Run(t.Context(), "second")
+		require.NoError(t, err)
+	})
+
 	t.Run("already-canceled call never commits history", func(t *testing.T) {
 		model := &fakeModel{responses: []fakeModelResponse{
 			{Output: []agent.Item{agent.AssistantMessage("first")}},
@@ -382,4 +402,24 @@ func TestSession_History(t *testing.T) {
 
 		require.Equal(t, []agent.Item{agent.UserMessage("first"), agent.AssistantMessage("hello")}, sess.History())
 	})
+}
+
+// cancelBeforeRespondModel cancels the exact run context once, before returning
+// a scripted successful response. The cancellation happens only on the first
+// call so a later run can prove the session's busy state was cleaned up.
+type cancelBeforeRespondModel struct {
+	mu        sync.Mutex
+	cancelled bool
+	cancel    context.CancelFunc
+	resp      *llm.ChatResponse
+}
+
+func (m *cancelBeforeRespondModel) Complete(_ context.Context, _ llm.ChatRequest) (*llm.ChatResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.cancelled {
+		m.cancelled = true
+		m.cancel()
+	}
+	return m.resp, nil
 }
