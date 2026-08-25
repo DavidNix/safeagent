@@ -17,6 +17,14 @@ const DefaultMaxTurns = 10
 type Runner struct {
 	// MaxTurns caps model invocations per run. Zero means DefaultMaxTurns.
 	MaxTurns int
+	// CompactionThreshold is the fraction of the context window at which
+	// proactive compaction triggers before a normal model call. Zero selects
+	// DefaultCompactionThreshold; explicit values must be greater than zero and
+	// less than one.
+	CompactionThreshold float64
+	// DisableCompaction disables proactive compaction discovery and summary
+	// rewrites for this run.
+	DisableCompaction bool
 	// Context is an arbitrary value passed to tools and guardrails via
 	// RunContext.
 	Context any
@@ -61,6 +69,9 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 	if maxTurns <= 0 {
 		maxTurns = DefaultMaxTurns
 	}
+	if err := validateCompactionThreshold(r.CompactionThreshold); err != nil {
+		return nil, err
+	}
 	rc := &RunContext{Context: r.Context, tracer: tracer}
 	history := make([]Item, len(input))
 	copy(history, input)
@@ -85,6 +96,14 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 		settings := agent.ModelSettings
 		if !agent.DisableToolChoiceReset && usedTools && settings.ToolChoice != "none" {
 			settings.ToolChoice = ""
+		}
+		newHistory, summaryItem, compacted, err := r.maybeCompact(ctx, rc, tracer, agent, instructions, history, settings)
+		if err != nil {
+			return nil, err
+		}
+		if compacted {
+			history = newHistory
+			result.NewItems = append(result.NewItems, summaryItem)
 		}
 		req := buildChatRequest(instructions, history, settings, agent.toolDefinitions())
 		resp, err := agent.Model.Complete(ctx, req)
@@ -170,6 +189,12 @@ func buildChatMessages(instructions string, input []Item) []llm.ChatMessage {
 			messages = append(messages, llm.ChatMessage{Role: "tool", Content: v.Output, ToolCallID: v.CallID})
 		case Reasoning:
 			// Reasoning traces are output-only and never replayed to the model.
+		case CompactionSummary:
+			// Anchored conversation context: a probe question answered by the
+			// effective summary, never a system instruction.
+			flush()
+			messages = append(messages, llm.ChatMessage{Role: "user", Content: compactionProbeQuestion})
+			messages = append(messages, llm.ChatMessage{Role: "assistant", Content: v.Content})
 		}
 	}
 	flush()
