@@ -1093,18 +1093,18 @@ func TestRunner_Run(t *testing.T) {
 
 		instruction := summaryInstruction(t, model.requests[0])
 		assertOrderedSummarySections(t, instruction)
-		require.Contains(t, instruction, "<previous-summary>")
-		require.Contains(t, instruction, "prior summary facts")
-		require.Contains(t, instruction, "</previous-summary>")
-		require.Equal(t, 1, strings.Count(instruction, "prior summary facts"))
+		// The final instruction carries no model-derived prior summary text.
+		require.NotContains(t, instruction, "prior summary facts")
+		require.NotContains(t, instruction, "<previous-summary>")
 		require.Contains(t, instruction, "stale")
 		require.Contains(t, instruction, "preserve")
 
-		// The prior summary is carried only in the instruction, not duplicated
-		// as a separate conversation message.
-		for _, it := range summaryConversation(t, model.requests[0]) {
-			require.NotEqual(t, agent.Item(agent.Message{Role: agent.RoleAssistant, Content: "prior summary facts"}), it)
-		}
+		// The prior summary appears exactly once as earlier anchored assistant
+		// conversation data, following the user compaction probe.
+		conv := summaryConversation(t, model.requests[0])
+		require.Equal(t, agent.UserMessage("What did we do so far?"), conv[0])
+		require.Equal(t, agent.AssistantMessage("<previous-summary>\nprior summary facts\n</previous-summary>"), conv[1])
+		require.Equal(t, 1, strings.Count(conv[1].(agent.Message).Content, "prior summary facts"))
 
 		// The prior summary is replaced, not repeated, in the rewritten history.
 		require.NotContains(t, model.requests[1].Input, agent.Item(agent.Message{Role: agent.RoleAssistant, Content: "prior summary facts"}))
@@ -1459,6 +1459,8 @@ func TestRunner_Run(t *testing.T) {
 			agent.UserMessage("u0"),
 			agent.AssistantMessage("a0"),
 			agent.UserMessage("u1"),
+			agent.AssistantMessage("a1"),
+			agent.UserMessage("u2"),
 		})
 
 		require.NoError(t, err)

@@ -225,11 +225,13 @@ func (r *Runner) recoverOverflow(ctx context.Context, rc *RunContext, tracer Tra
 		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
 	}
 	output, usage, err := parseChatResponse(resp)
-	tracer.ModelCallEnded(ctx, agent, summaryReq, resp, err)
-	if err != nil {
-		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	var summaryText string
+	if err == nil {
+		summaryText, err = assistantContent(output)
 	}
-	summaryText, err := assistantContent(output)
+	// Emit exactly one ModelCallEnded for the summary invocation, carrying the
+	// parse or semantic-validation error.
+	tracer.ModelCallEnded(ctx, agent, summaryReq, resp, err)
 	if err != nil {
 		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
 	}
