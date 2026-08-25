@@ -566,7 +566,7 @@ func TestCircuitBreaker_Complete(t *testing.T) {
 		t.Cleanup(primaryServer.Close)
 		fallbackServer := chatCompletionServer(t, http.StatusOK, "fallback", nil, nil)
 		t.Cleanup(fallbackServer.Close)
-		events := make(chan llm.FailoverEvent, 1)
+		events := make(chan llm.FailoverEvent, 2)
 		primary := llm.NewClient("shared", llm.WithProviderID("primary"), llm.WithBaseURL(primaryServer.URL))
 		fallback := llm.NewClient("shared", llm.WithProviderID("fallback"), llm.WithBaseURL(fallbackServer.URL))
 		breaker := llm.NewCircuitBreakerWithConfig(llm.BreakerConfig{
@@ -583,8 +583,13 @@ func TestCircuitBreaker_Complete(t *testing.T) {
 		}
 
 		require.Equal(t, int32(2), primaryHits.Load())
-		event := <-events
-		require.False(t, event.CountedAgainstBreaker)
+		require.Len(t, events, 2)
+		for range 2 {
+			event := <-events
+			require.False(t, event.CountedAgainstBreaker)
+			require.Equal(t, "primary", event.FromProvider)
+			require.Equal(t, "fallback", event.ToProvider)
+		}
 	})
 
 	t.Run("overflow returned when all providers overflow", func(t *testing.T) {

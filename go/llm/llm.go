@@ -487,7 +487,7 @@ func classifyOverflow(statusErr *StatusError) error {
 	}
 	var payload struct {
 		Error struct {
-			Code     string `json:"code"`
+			Code     json.RawMessage `json:"code"`
 			Metadata struct {
 				ErrorType string `json:"error_type"`
 			} `json:"metadata"`
@@ -497,7 +497,7 @@ func classifyOverflow(statusErr *StatusError) error {
 		switch {
 		case payload.Error.Metadata.ErrorType == "context_length_exceeded":
 			return &ContextOverflowError{Err: statusErr}
-		case payload.Error.Code == "context_length_exceeded":
+		case string(payload.Error.Code) == `"context_length_exceeded"`:
 			return &ContextOverflowError{Err: statusErr}
 		}
 	}
