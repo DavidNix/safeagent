@@ -21,8 +21,9 @@ const (
 	// token budget selected as 25% of the context window.
 	compactionTailBudgetMin = 2000
 	compactionTailBudgetMax = 8000
-	// compactionToolOutputLimit caps how many runes of an old tool output are
-	// sent to the summarizer.
+	// compactionToolOutputLimit caps the total runes of an old tool output sent
+	// to the summarizer, including the truncation marker appended to a truncated
+	// value.
 	compactionToolOutputLimit = 2000
 	// compactionTruncationMarker is appended to a truncated tool output so the
 	// summarizer can tell the content was cut.
@@ -267,14 +268,16 @@ func buildSummaryRequest(prefix []Item) []llm.ChatMessage {
 	return messages
 }
 
-// capOutput truncates an old tool output to compactionToolOutputLimit runes on
-// rune boundaries, appending an explicit truncation marker.
+// capOutput truncates an old tool output on rune boundaries, reserving room so
+// that the returned content plus the truncation marker stays within
+// compactionToolOutputLimit runes.
 func capOutput(output string) string {
 	if utf8.RuneCountInString(output) <= compactionToolOutputLimit {
 		return output
 	}
+	contentLimit := compactionToolOutputLimit - utf8.RuneCountInString(compactionTruncationMarker)
 	r := []rune(output)
-	return string(r[:compactionToolOutputLimit]) + compactionTruncationMarker
+	return string(r[:contentLimit]) + compactionTruncationMarker
 }
 
 // buildSummaryInstruction renders the ordered OpenCode summary template plus

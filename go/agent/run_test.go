@@ -962,6 +962,8 @@ func TestRunner_Run(t *testing.T) {
 		runner := &agent.Runner{MaxTurns: 1}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage("a0"),
 			agent.UserMessage("u1"),
 			agent.AssistantMessage("a1"),
 			agent.UserMessage("u2"),
@@ -1013,11 +1015,11 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("summary")}},
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
-		// A large schema is projected as response_format and must count toward
-		// the estimate even though the history itself is tiny.
+		// A large valid schema is projected as response_format and must count
+		// toward the estimate even though the history itself is tiny.
 		output := &llm.StructuredOutput{
 			Name:   "result",
-			Schema: json.RawMessage(strings.Repeat(" ", 10000)),
+			Schema: json.RawMessage(`{"type":"object","description":"` + strings.Repeat("s", 10000) + `","properties":{}}`),
 		}
 		ag := &agent.Agent{
 			Name:          "assistant",
@@ -1224,7 +1226,14 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("summary")}},
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
-		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		// Bulky instructions cross the threshold while the history stays small,
+		// so the removable prefix is exactly the four-item role/tool block.
+		ag := &agent.Agent{
+			Name:          "assistant",
+			Instructions:  strings.Repeat("i", 12000),
+			Model:         model,
+			ContextWindow: 2000,
+		}
 		runner := &agent.Runner{MaxTurns: 1}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
@@ -1232,7 +1241,8 @@ func TestRunner_Run(t *testing.T) {
 			agent.AssistantMessage("old assistant"),
 			agent.ToolCall{ID: "call_9", Name: "inspect", Arguments: `{"q":"x"}`},
 			agent.ToolOutput{CallID: "call_9", Name: "inspect", Output: "tool result"},
-			agent.UserMessage(strings.Repeat("a", 20000)),
+			agent.UserMessage("u1"),
+			agent.AssistantMessage("a1"),
 			agent.UserMessage("u2"),
 		})
 
@@ -1267,7 +1277,10 @@ func TestRunner_Run(t *testing.T) {
 		require.Len(t, model.requests, 2)
 		_, ok := result.History[0].(agent.CompactionSummary)
 		require.True(t, ok, "huge older turn must be compacted")
-		require.Equal(t, []agent.Item{agent.UserMessage("u1")}, result.History[1:])
+		require.Equal(t, []agent.Item{
+			agent.UserMessage("u1"),
+			agent.AssistantMessage("final"),
+		}, result.History[1:])
 	})
 
 	t.Run("tail selection keeps both small turns so no prefix is removed", func(t *testing.T) {
@@ -1307,7 +1320,9 @@ func TestRunner_Run(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Len(t, model.requests, 1)
-		require.Len(t, result.History, 1)
+		// The oversized current turn is left unchanged, and the successful run
+		// appends the final model output.
+		require.Len(t, result.History, 2)
 	})
 
 	t.Run("summary input truncates old tool output and omits reasoning", func(t *testing.T) {
@@ -1342,7 +1357,9 @@ func TestRunner_Run(t *testing.T) {
 		require.NotEmpty(t, output, "truncated tool output must be retained")
 		require.NotContains(t, output, big)
 		require.Contains(t, output, "truncated")
-		require.True(t, strings.HasPrefix(output, strings.Repeat("o", 2000)))
+		require.LessOrEqual(t, utf8.RuneCountInString(output), 2000, "content plus truncation marker must stay within the rune cap")
+		require.True(t, strings.HasSuffix(output, toolOutputTruncationMarker))
+		require.True(t, strings.HasPrefix(output, strings.Repeat("o", cappedToolOutputContentRunes())))
 		require.NotContains(t, summaryInstruction(t, model.requests[0]), "top-secret-reasoning")
 		for _, it := range conv {
 			require.NotEqual(t, agent.Item(agent.Reasoning{Content: "top-secret-reasoning"}), it)
@@ -1378,10 +1395,10 @@ func TestRunner_Run(t *testing.T) {
 			}
 		}
 		require.True(t, utf8.ValidString(output), "truncated output must be valid UTF-8")
-		require.Equal(t, 2000, utf8.RuneCountInString(output), "truncated output must be capped at 2000 runes")
+		require.LessOrEqual(t, utf8.RuneCountInString(output), 2000, "content plus truncation marker must stay within the rune cap")
 		require.NotContains(t, output, big)
 		require.Contains(t, output, "truncated")
-		require.True(t, strings.HasPrefix(output, strings.Repeat("é", 2000)))
+		require.True(t, strings.HasPrefix(output, strings.Repeat("é", cappedToolOutputContentRunes())))
 		require.NotContains(t, output, strings.Repeat("é", 2001))
 	})
 
@@ -1593,7 +1610,9 @@ func TestRunner_Run(t *testing.T) {
 		primary := llm.NewClient("primary", llm.WithBaseURL(primaryServer.URL))
 		fallback := llm.NewClient("fallback", llm.WithBaseURL(fallbackServer.URL))
 		breaker := llm.NewCircuitBreaker(primary, fallback)
-		ag := &agent.Agent{Name: "assistant", Model: breaker}
+		// A static window skips context-discovery HTTP traffic so the hit
+		// counters reflect completion requests only.
+		ag := &agent.Agent{Name: "assistant", Model: breaker, ContextWindow: 100_000}
 
 		result, err := (&agent.Runner{}).Run(t.Context(), ag, "hello")
 
@@ -1613,7 +1632,9 @@ func TestRunner_Run(t *testing.T) {
 		primary := llm.NewClient("primary", llm.WithBaseURL(primaryServer.URL))
 		fallback := llm.NewClient("fallback", llm.WithBaseURL(fallbackServer.URL))
 		breaker := llm.NewCircuitBreaker(primary, fallback)
-		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: breaker}
+		// A static window skips context-discovery HTTP traffic so the hit
+		// counters reflect completion requests only.
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: breaker, ContextWindow: 100_000}
 
 		_, err := (&agent.Runner{}).RunItems(t.Context(), ag, reactiveInput())
 
@@ -1943,6 +1964,16 @@ func reactiveInput() []agent.Item {
 // provider-reported overflow in fakeModel responses.
 func overflowErr() error {
 	return &llm.ContextOverflowError{Err: errors.New("context overflow")}
+}
+
+// toolOutputTruncationMarker mirrors the production truncation marker so tests
+// can assert the marker-reserved content length of a capped tool output.
+const toolOutputTruncationMarker = "\n... [output truncated] ...\n"
+
+// cappedToolOutputContentRunes is the maximum number of content runes a capped
+// tool output may carry before the truncation marker is appended.
+func cappedToolOutputContentRunes() int {
+	return 2000 - utf8.RuneCountInString(toolOutputTruncationMarker)
 }
 
 func overflowServer(t *testing.T, hits *atomic.Int32) *httptest.Server {

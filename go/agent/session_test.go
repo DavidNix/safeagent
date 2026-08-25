@@ -121,10 +121,12 @@ func TestSession_Run(t *testing.T) {
 		require.Equal(t, []agent.Item{agent.UserMessage("first"), agent.AssistantMessage(strings.Repeat("a", 8000))}, sess.History())
 
 		// Run 2 triggers compaction: the summary call succeeds, then the normal
-		// call fails. The run must not commit the summary or any partial state.
+		// call fails. Run 1 (normal), run 2 summary, and run 2 failing normal
+		// call together account for three requests. The run must not commit the
+		// summary or any partial state.
 		_, err = sess.Run(t.Context(), "second")
 		require.Error(t, err)
-		require.Len(t, model.requests, 2) // summary call ran; normal call failed
+		require.Len(t, model.requests, 3) // run 1 normal + run 2 summary + run 2 normal
 
 		require.Equal(t, []agent.Item{agent.UserMessage("first"), agent.AssistantMessage(strings.Repeat("a", 8000))}, sess.History())
 	})
