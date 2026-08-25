@@ -190,10 +190,7 @@ func previousUserTurnIndex(items []Item, last int) int {
 }
 
 func compactionTailBudget(window int) int {
-	budget := max(int(math.Round(0.25*float64(window))), compactionTailBudgetMin)
-	if budget > compactionTailBudgetMax {
-		budget = compactionTailBudgetMax
-	}
+	budget := min(max(int(math.Round(0.25*float64(window))), compactionTailBudgetMin), compactionTailBudgetMax)
 	return budget
 }
 

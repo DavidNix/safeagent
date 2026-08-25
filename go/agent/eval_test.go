@@ -35,21 +35,21 @@ type evalFixtures struct {
 
 // evalCase is one synthetic compaction fixture.
 type evalCase struct {
-	Name                    string    `json:"name"`
-	Instructions            string    `json:"instructions"`
-	ContextWindow           int       `json:"context_window"`
-	MaxTurns                int       `json:"max_turns"`
-	MinCompactions          int       `json:"min_compactions"`
-	UseTool                 bool      `json:"use_tool"`
-	ToolName                string    `json:"tool_name"`
-	ToolDescription         string    `json:"tool_description"`
-	ToolOutputs             []string  `json:"tool_outputs"`
-	RequireRetainedToolPair bool      `json:"require_retained_tool_pair"`
-	SetupPrompts            []string  `json:"setup_prompts"`
-	ContinuationPrompt      string    `json:"continuation_prompt"`
-	ExpectedFacts           []string  `json:"expected_facts"`
-	ForbiddenClaims         []string  `json:"forbidden_claims"`
-	ScoringRubric           string    `json:"scoring_rubric"`
+	Name                    string   `json:"name"`
+	Instructions            string   `json:"instructions"`
+	ContextWindow           int      `json:"context_window"`
+	MaxTurns                int      `json:"max_turns"`
+	MinCompactions          int      `json:"min_compactions"`
+	UseTool                 bool     `json:"use_tool"`
+	ToolName                string   `json:"tool_name"`
+	ToolDescription         string   `json:"tool_description"`
+	ToolOutputs             []string `json:"tool_outputs"`
+	RequireRetainedToolPair bool     `json:"require_retained_tool_pair"`
+	SetupPrompts            []string `json:"setup_prompts"`
+	ContinuationPrompt      string   `json:"continuation_prompt"`
+	ExpectedFacts           []string `json:"expected_facts"`
+	ForbiddenClaims         []string `json:"forbidden_claims"`
+	ScoringRubric           string   `json:"scoring_rubric"`
 }
 
 type evalUsage struct {
@@ -426,13 +426,13 @@ func validateEvalFixtures(t *testing.T, fixtures evalFixtures) {
 	require.Equal(t, evalSchemaVersion, fixtures.SchemaVersion)
 
 	wantNames := map[string]bool{
-		"goal_continuity":     true,
+		"goal_continuity":      true,
 		"changed_requirements": true,
-		"exact_paths_errors":  true,
-		"pending_work":        true,
-		"noisy_tool_output":   true,
-		"tool_pair_integrity": true,
-		"repeated_compaction": true,
+		"exact_paths_errors":   true,
+		"pending_work":         true,
+		"noisy_tool_output":    true,
+		"tool_pair_integrity":  true,
+		"repeated_compaction":  true,
 	}
 	require.Equal(t, len(wantNames), len(fixtures.Cases))
 
