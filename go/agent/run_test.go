@@ -755,6 +755,413 @@ func TestRunner_Run(t *testing.T) {
 		require.EqualError(t, err, `agent "assistant" has no model`)
 	})
 
+	t.Run("compaction threshold boundary", func(t *testing.T) {
+		t.Run("below the default 0.85 boundary does not compact", func(t *testing.T) {
+			model := &fakeModel{responses: []fakeModelResponse{
+				{Output: []agent.Item{agent.AssistantMessage("final")}},
+			}}
+			ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+			runner := &agent.Runner{MaxTurns: 1}
+
+			_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+				agent.UserMessage("u0"),
+				agent.AssistantMessage("old reply"),
+				agent.UserMessage("u1"),
+				agent.AssistantMessage("a1"),
+				agent.UserMessage("u2"),
+			})
+
+			require.NoError(t, err)
+			require.Len(t, model.requests, 1)
+		})
+
+		t.Run("reaching the default 0.85 boundary compacts once", func(t *testing.T) {
+			model := &fakeModel{responses: []fakeModelResponse{
+				{Output: []agent.Item{agent.AssistantMessage("summary")}},
+				{Output: []agent.Item{agent.AssistantMessage("final")}},
+			}}
+			ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+			runner := &agent.Runner{MaxTurns: 1}
+
+			_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+				agent.UserMessage("u0"),
+				agent.AssistantMessage(strings.Repeat("a", 20000)),
+				agent.UserMessage("u1"),
+				agent.AssistantMessage("a1"),
+				agent.UserMessage("u2"),
+			})
+
+			require.NoError(t, err)
+			require.Len(t, model.requests, 2)
+		})
+	})
+
+	t.Run("compaction threshold override changes the boundary", func(t *testing.T) {
+		small := []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage(strings.Repeat("z", 600)),
+			agent.UserMessage("u1"),
+			agent.AssistantMessage("a1"),
+			agent.UserMessage("u2"),
+		}
+
+		t.Run("default threshold skips the small conversation", func(t *testing.T) {
+			model := &fakeModel{responses: []fakeModelResponse{
+				{Output: []agent.Item{agent.AssistantMessage("final")}},
+			}}
+			ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 400}
+			runner := &agent.Runner{MaxTurns: 1}
+
+			_, err := runner.RunItems(t.Context(), ag, small)
+
+			require.NoError(t, err)
+			require.Len(t, model.requests, 1)
+		})
+
+		t.Run("a lower explicit ratio triggers on the same conversation", func(t *testing.T) {
+			model := &fakeModel{responses: []fakeModelResponse{
+				{Output: []agent.Item{agent.AssistantMessage("summary")}},
+				{Output: []agent.Item{agent.AssistantMessage("final")}},
+			}}
+			ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 400}
+			runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.1}
+
+			_, err := runner.RunItems(t.Context(), ag, small)
+
+			require.NoError(t, err)
+			require.Len(t, model.requests, 2)
+		})
+	})
+
+	t.Run("invalid compaction thresholds return a user error before model work", func(t *testing.T) {
+		for _, ratio := range []float64{-1, 1, 2} {
+			t.Run(fmt.Sprintf("ratio %v", ratio), func(t *testing.T) {
+				model := &fakeModel{responses: []fakeModelResponse{
+					{Output: []agent.Item{agent.AssistantMessage("unused")}},
+				}}
+				ag := &agent.Agent{Name: "assistant", Model: model}
+				runner := &agent.Runner{CompactionThreshold: ratio}
+
+				_, err := runner.Run(t.Context(), ag, "Hi")
+
+				var userErr *agent.UserError
+				require.ErrorAs(t, err, &userErr)
+				require.Empty(t, model.requests)
+			})
+		}
+	})
+
+	t.Run("context window override takes precedence over discovery", func(t *testing.T) {
+		model := &windowModel{fakeModel: &fakeModel{}, window: 5000}
+		model.responses = []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, compactibleInput())
+
+		require.NoError(t, err)
+		// Override (2000) triggers; discovery (5000) would not, so compaction
+		// proves the override won, and the model was never asked to discover.
+		require.Len(t, model.requests, 2)
+		require.Equal(t, 0, model.calls)
+	})
+
+	t.Run("model discovery is used when the context window override is zero", func(t *testing.T) {
+		model := &windowModel{fakeModel: &fakeModel{}, window: 2000}
+		model.responses = []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, compactibleInput())
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+		require.Equal(t, 1, model.calls)
+	})
+
+	t.Run("context window discovery failure skips compaction and allows the ordinary call", func(t *testing.T) {
+		model := &windowModel{fakeModel: &fakeModel{}, err: errors.New("no window")}
+		model.responses = []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		runner := &agent.Runner{}
+
+		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
+
+		require.NoError(t, err)
+		require.Equal(t, "final", result.FinalOutput)
+		require.Len(t, model.requests, 1)
+	})
+
+	t.Run("model without context window capability skips compaction", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		runner := &agent.Runner{}
+
+		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
+
+		require.NoError(t, err)
+		require.Equal(t, "final", result.FinalOutput)
+		require.Len(t, model.requests, 1)
+	})
+
+	t.Run("disable compaction skips discovery and summary but performs the ordinary call", func(t *testing.T) {
+		model := &windowModel{fakeModel: &fakeModel{}, window: 2000}
+		model.responses = []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
+		runner := &agent.Runner{DisableCompaction: true}
+
+		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
+
+		require.NoError(t, err)
+		require.Equal(t, "final", result.FinalOutput)
+		require.Len(t, model.requests, 1)
+		require.Equal(t, 0, model.calls)
+	})
+
+	t.Run("request estimate counts instructions and tool definitions, not history alone", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		tool := agent.Tool{
+			Name:        "big_tool",
+			Description: strings.Repeat("d", 8000),
+			OnInvoke: func(_ context.Context, _ *agent.RunContext, _ string) (string, error) {
+				return "ok", nil
+			},
+		}
+		ag := &agent.Agent{
+			Name:          "assistant",
+			Instructions:  strings.Repeat("i", 8000),
+			Model:         model,
+			ContextWindow: 3000,
+			Tools:         []agent.Tool{tool},
+		}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("u1"),
+			agent.AssistantMessage("a1"),
+			agent.UserMessage("u2"),
+		})
+
+		require.NoError(t, err)
+		// The tiny history alone would not reach the boundary; the bulky
+		// instructions and tool definition push the full-request estimate over.
+		require.Len(t, model.requests, 2)
+	})
+
+	t.Run("summary call uses the active model without tools and does not consume a turn", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}, Usage: agent.Usage{Requests: 1, InputTokens: 9, OutputTokens: 4, TotalTokens: 13}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}, Usage: agent.Usage{Requests: 1, InputTokens: 20, OutputTokens: 6, TotalTokens: 26}},
+		}}
+		tool := agent.Tool{
+			Name:        "t",
+			Description: "a tool",
+			OnInvoke: func(_ context.Context, _ *agent.RunContext, _ string) (string, error) {
+				return "ok", nil
+			},
+		}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000, Tools: []agent.Tool{tool}}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
+
+		// MaxTurns is 1; the summary call must not count as a turn.
+		require.NoError(t, err)
+		require.Equal(t, "final", result.FinalOutput)
+		require.Equal(t, agent.Usage{Requests: 2, InputTokens: 29, OutputTokens: 10, TotalTokens: 39}, result.Usage)
+		// The summary call went to the same model with no tools; the ordinary
+		// call still exposes the agent's tool.
+		require.Empty(t, model.rawRequests[0].Tools)
+		require.Len(t, model.rawRequests[1].Tools, 1)
+	})
+
+	t.Run("summary prompt is anchored with the settled structure and prior summary", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("new summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.CompactionSummary{Content: "prior summary facts"},
+			agent.UserMessage("u0"),
+			agent.AssistantMessage(strings.Repeat("a", 20000)),
+			agent.UserMessage("u1"),
+			agent.UserMessage("u2"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+
+		prompt := summaryPrompt(t, model.requests[0])
+		assertOrderedSummarySections(t, prompt)
+		require.Contains(t, prompt, "<previous-summary>")
+		require.Contains(t, prompt, "prior summary facts")
+		require.Contains(t, prompt, "</previous-summary>")
+		require.Equal(t, 1, strings.Count(prompt, "prior summary facts"))
+		require.Contains(t, prompt, "stale")
+		require.Contains(t, prompt, "preserve")
+
+		// The prior summary is replaced, not repeated, in the rewritten history.
+		require.NotContains(t, model.requests[1].Input, agent.Item(agent.Message{Role: agent.RoleAssistant, Content: "prior summary facts"}))
+		require.Contains(t, model.requests[1].Input, agent.Item(agent.Message{Role: agent.RoleAssistant, Content: "new summary"}))
+	})
+
+	t.Run("compaction summary serializes as a user/assistant pair after the system instruction", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Stable system instruction", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, compactibleInput())
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+
+		normal := model.requests[1]
+		require.Equal(t, "Stable system instruction", normal.SystemInstructions)
+		require.Equal(t, agent.UserMessage("What did we do so far?"), normal.Input[0])
+		require.Equal(t, agent.AssistantMessage("summary"), normal.Input[1])
+	})
+
+	t.Run("run result history is effective and new items include the summary", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
+
+		require.NoError(t, err)
+		cs, ok := result.History[0].(agent.CompactionSummary)
+		require.True(t, ok)
+		require.Equal(t, "summary", cs.Content)
+		require.Len(t, result.NewItems, 2)
+		ni0, ok := result.NewItems[0].(agent.CompactionSummary)
+		require.True(t, ok)
+		require.Equal(t, "summary", ni0.Content)
+		require.Equal(t, agent.AssistantMessage("final"), result.NewItems[1])
+	})
+
+	t.Run("tail selection retains at most two ordinary user turns", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		result, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage(strings.Repeat("a", 20000)),
+			agent.UserMessage("u1"),
+			agent.AssistantMessage("a1"),
+			agent.UserMessage("u2"),
+			agent.AssistantMessage("a2"),
+			agent.UserMessage("u3"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+		_, ok := result.History[0].(agent.CompactionSummary)
+		require.True(t, ok)
+
+		userTurns := 0
+		for _, it := range result.History[1:] {
+			if m, ok := it.(agent.Message); ok && m.Role == agent.RoleUser {
+				userTurns++
+			}
+		}
+		require.LessOrEqual(t, userTurns, 2)
+	})
+
+	t.Run("tool call and output group is never split", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		result, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage(strings.Repeat("a", 20000)),
+			agent.UserMessage("u1"),
+			agent.AssistantMessage("a1"),
+			agent.ToolCall{ID: "call_1", Name: "inspect", Arguments: "{}"},
+			agent.ToolOutput{CallID: "call_1", Name: "inspect", Output: "tool-result"},
+			agent.UserMessage("u2"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+
+		hasCall, hasOutput := false, false
+		for _, it := range result.History {
+			switch v := it.(type) {
+			case agent.ToolCall:
+				if v.ID == "call_1" {
+					hasCall = true
+				}
+			case agent.ToolOutput:
+				if v.CallID == "call_1" {
+					hasOutput = true
+				}
+			}
+		}
+		require.True(t, hasCall, "tool call must be retained")
+		require.True(t, hasOutput, "tool output must be retained")
+	})
+
+	t.Run("summary input truncates old tool output and omits reasoning", func(t *testing.T) {
+		big := strings.Repeat("o", 5000)
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage("a0"),
+			agent.ToolCall{ID: "call_1", Name: "inspect", Arguments: "{}"},
+			agent.ToolOutput{CallID: "call_1", Name: "inspect", Output: big},
+			agent.Reasoning{Content: "top-secret-reasoning"},
+			agent.UserMessage(strings.Repeat("a", 20000)),
+			agent.UserMessage("u2"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+
+		prompt := summaryPrompt(t, model.requests[0])
+		require.NotContains(t, prompt, "top-secret-reasoning")
+		require.NotContains(t, prompt, big)
+		require.Contains(t, prompt, strings.Repeat("o", 2000))
+		require.Contains(t, prompt, "truncated")
+	})
+
 	t.Run("e2e local client", func(t *testing.T) {
 		skipE2EInShortMode(t)
 		baseURL := requireE2EEnv(t, aiBaseURLEnv)
@@ -909,6 +1316,74 @@ func loopTool() agent.Tool {
 			return "ok", nil
 		},
 	}
+}
+
+// windowModel is a fakeModel that also implements agent.ContextWindowModel so
+// tests can exercise proactive context-window discovery.
+type windowModel struct {
+	*fakeModel
+	window int
+	err    error
+	calls  int
+}
+
+func (m *windowModel) ContextWindow(context.Context) (int, error) {
+	m.calls++
+	if m.err != nil {
+		return 0, m.err
+	}
+	return m.window, nil
+}
+
+// compactibleInput is a history that reliably crosses the default compaction
+// threshold against a 2000-token context window while leaving a removable
+// prefix (u0 and its long assistant reply) ahead of the retained tail.
+func compactibleInput() []agent.Item {
+	return []agent.Item{
+		agent.UserMessage("u0"),
+		agent.AssistantMessage(strings.Repeat("a", 8000)),
+		agent.UserMessage("u1"),
+		agent.AssistantMessage("a1"),
+		agent.UserMessage("u2"),
+	}
+}
+
+// summaryPrompt extracts the summary prompt from the captured summary request:
+// a single user message with no tools.
+func summaryPrompt(t *testing.T, req capturedModelRequest) string {
+	t.Helper()
+	require.Empty(t, req.Tools, "summary request must carry no tools")
+	var b strings.Builder
+	for _, it := range req.Input {
+		if m, ok := it.(agent.Message); ok && m.Role == agent.RoleUser {
+			b.WriteString(m.Content)
+		}
+	}
+	prompt := b.String()
+	require.NotEmpty(t, prompt)
+	return prompt
+}
+
+func assertOrderedSummarySections(t *testing.T, prompt string) {
+	t.Helper()
+	sections := []string{
+		"## Goal",
+		"## Constraints & Preferences",
+		"## Progress",
+		"## Key Decisions",
+		"## Next Steps",
+		"## Critical Context",
+		"## Relevant Files",
+	}
+	last := -1
+	for _, s := range sections {
+		idx := strings.Index(prompt, s)
+		require.Greater(t, idx, last, "summary section %q missing or out of order", s)
+		last = idx
+	}
+	require.Contains(t, prompt, "Done")
+	require.Contains(t, prompt, "In Progress")
+	require.Contains(t, prompt, "Blocked")
 }
 
 type recordingTracer struct {

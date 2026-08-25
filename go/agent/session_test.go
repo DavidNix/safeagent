@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -63,6 +64,48 @@ func TestSession_Run(t *testing.T) {
 			agent.AssistantMessage("hello"),
 			agent.UserMessage("second"),
 		}, model.requests[1].Input)
+	})
+
+	t.Run("session commits and reuses effective compacted history", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage(strings.Repeat("a", 8000))}}, // run 1 normal
+			{Output: []agent.Item{agent.AssistantMessage("second final")}},            // run 2 normal
+			{Output: []agent.Item{agent.AssistantMessage("summary three")}},           // run 3 summary
+			{Output: []agent.Item{agent.AssistantMessage("third final")}},             // run 3 normal
+			{Output: []agent.Item{agent.AssistantMessage("fourth final")}},            // run 4 normal
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
+
+		// Run 1 is a single small turn; no removable prefix, no compaction.
+		_, err := sess.Run(t.Context(), "first")
+		require.NoError(t, err)
+		require.Len(t, model.requests, 1)
+
+		// Run 2 has only two user turns, so there is still no removable prefix.
+		_, err = sess.Run(t.Context(), "second")
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+
+		// Run 3 reaches three user turns and the big assistant reply crosses the
+		// threshold, so it compacts once (summary + normal call).
+		res3, err := sess.Run(t.Context(), "third")
+		require.NoError(t, err)
+		require.Equal(t, "third final", res3.FinalOutput)
+		require.Len(t, model.requests, 4)
+
+		hist := sess.History()
+		cs, ok := hist[0].(agent.CompactionSummary)
+		require.True(t, ok)
+		require.Equal(t, "summary three", cs.Content)
+
+		// Run 4 replays the committed effective history: the summary pair is
+		// serialized into the request instead of the old full conversation.
+		_, err = sess.Run(t.Context(), "fourth")
+		require.NoError(t, err)
+		require.Len(t, model.requests, 5)
+		require.Contains(t, model.requests[4].Input, agent.Item(agent.UserMessage("What did we do so far?")))
+		require.Contains(t, model.requests[4].Input, agent.Item(agent.AssistantMessage("summary three")))
 	})
 
 	t.Run("overlapping run returns typed busy error without blocking model work", func(t *testing.T) {
