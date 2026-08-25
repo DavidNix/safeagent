@@ -555,6 +555,97 @@ func TestCircuitBreaker_Complete(t *testing.T) {
 		require.NotNil(t, resp)
 		require.Equal(t, "primary", request.JSONBody["model"])
 	})
+
+	t.Run("overflow falls back and does not open circuit", func(t *testing.T) {
+		var primaryHits atomic.Int32
+		primaryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			primaryHits.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Input length 5000 exceeds the maximum context length of 4096"}}`))
+		}))
+		t.Cleanup(primaryServer.Close)
+		fallbackServer := chatCompletionServer(t, http.StatusOK, "fallback", nil, nil)
+		t.Cleanup(fallbackServer.Close)
+		events := make(chan llm.FailoverEvent, 1)
+		primary := llm.NewClient("shared", llm.WithProviderID("primary"), llm.WithBaseURL(primaryServer.URL))
+		fallback := llm.NewClient("shared", llm.WithProviderID("fallback"), llm.WithBaseURL(fallbackServer.URL))
+		breaker := llm.NewCircuitBreakerWithConfig(llm.BreakerConfig{
+			FailureThreshold: 1,
+			OnFailover: func(_ context.Context, event llm.FailoverEvent) {
+				events <- event
+			},
+		}, primary, fallback)
+
+		for range 2 {
+			resp, err := breaker.Complete(t.Context(), llm.ChatRequest{})
+			require.NoError(t, err)
+			require.Equal(t, "fallback", resp.Choices[0].Message.Content)
+		}
+
+		require.Equal(t, int32(2), primaryHits.Load())
+		event := <-events
+		require.False(t, event.CountedAgainstBreaker)
+	})
+
+	t.Run("overflow returned when all providers overflow", func(t *testing.T) {
+		overflowBody := `{"error":{"message":"Input length 5000 exceeds the maximum context length of 4096"}}`
+		primaryServer := rawJSONServer(t, http.StatusBadRequest, overflowBody)
+		t.Cleanup(primaryServer.Close)
+		fallbackServer := rawJSONServer(t, http.StatusBadRequest, overflowBody)
+		t.Cleanup(fallbackServer.Close)
+		primary := llm.NewClient("primary", llm.WithBaseURL(primaryServer.URL))
+		fallback := llm.NewClient("fallback", llm.WithBaseURL(fallbackServer.URL))
+		breaker := llm.NewCircuitBreaker(primary, fallback)
+
+		_, err := breaker.Complete(t.Context(), llm.ChatRequest{})
+
+		var overflow *llm.ContextOverflowError
+		require.ErrorAs(t, err, &overflow)
+	})
+
+	t.Run("context window returns smallest positive known provider window", func(t *testing.T) {
+		primaryServer := modelsServer(t, http.StatusOK, `{"object":"list","data":[{"id":"a","context_length":8192}]}`, nil)
+		t.Cleanup(primaryServer.Close)
+		fallbackServer := modelsServer(t, http.StatusOK, `{"object":"list","data":[{"id":"b","max_model_len":4096}]}`, nil)
+		t.Cleanup(fallbackServer.Close)
+		primary := llm.NewClient("a", llm.WithBaseURL(primaryServer.URL))
+		fallback := llm.NewClient("b", llm.WithBaseURL(fallbackServer.URL))
+		breaker := llm.NewCircuitBreaker(primary, fallback)
+
+		window, err := breaker.ContextWindow(t.Context())
+
+		require.NoError(t, err)
+		require.Equal(t, 4096, window)
+	})
+
+	t.Run("context window ignores unknown provider discovery failures", func(t *testing.T) {
+		primaryServer := modelsServer(t, http.StatusServiceUnavailable, "down", nil)
+		t.Cleanup(primaryServer.Close)
+		fallbackServer := modelsServer(t, http.StatusOK, `{"object":"list","data":[{"id":"b","context_length":4096}]}`, nil)
+		t.Cleanup(fallbackServer.Close)
+		primary := llm.NewClient("a", llm.WithBaseURL(primaryServer.URL))
+		fallback := llm.NewClient("b", llm.WithBaseURL(fallbackServer.URL))
+		breaker := llm.NewCircuitBreaker(primary, fallback)
+
+		window, err := breaker.ContextWindow(t.Context())
+
+		require.NoError(t, err)
+		require.Equal(t, 4096, window)
+	})
+
+	t.Run("context window errors when all providers unknown", func(t *testing.T) {
+		primaryServer := modelsServer(t, http.StatusServiceUnavailable, "down", nil)
+		t.Cleanup(primaryServer.Close)
+		fallbackServer := modelsServer(t, http.StatusServiceUnavailable, "down", nil)
+		t.Cleanup(fallbackServer.Close)
+		primary := llm.NewClient("a", llm.WithBaseURL(primaryServer.URL))
+		fallback := llm.NewClient("b", llm.WithBaseURL(fallbackServer.URL))
+		breaker := llm.NewCircuitBreaker(primary, fallback)
+
+		_, err := breaker.ContextWindow(t.Context())
+
+		require.Error(t, err)
+	})
 }
 
 func testHTTPResponse(status int, content string) *http.Response {
