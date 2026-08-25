@@ -209,8 +209,6 @@ func runEvalCase(t *testing.T, client *llm.Client, modelName string, tc evalCase
 		}
 	}
 
-	beforeEstimate := estimateItems(source)
-
 	// The recall-dependent follow-up must rely on session/compaction memory, not
 	// refreshed tool evidence, so drop the forced tool choice and the tool itself
 	// before the continuation run.
@@ -226,6 +224,10 @@ func runEvalCase(t *testing.T, client *llm.Client, modelName string, tc evalCase
 	total.Add(res.Usage)
 	compactions += countSummaries(res.NewItems, &lastSummary)
 	appendSource(&source, tc.ContinuationPrompt, res.NewItems)
+
+	// beforeEstimate and afterEstimate are both derived after the continuation
+	// completes so the transcript and both estimates describe the same dialogue.
+	beforeEstimate := estimateItems(source)
 
 	if seq != nil {
 		require.Equal(t, toolCallsAfterSetup, seq.count(),

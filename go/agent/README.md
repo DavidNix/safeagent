@@ -53,9 +53,9 @@ result, err := runner.Run(ctx, assistant, "hello")
 
 ## The run loop
 
-One **turn** is one model invocation. Each turn the runner sends the system
-instructions, the *effective* item history (see "Context window and
-compaction"), and the agent's tools to the model, then acts on the response:
+Each turn, the runner sends the system instructions, the *effective* item
+history (see "Context window and compaction"), and the agent's tools to the
+model, then acts on the response:
 
 - **Tool calls** → every named tool is invoked (concurrently when the model
   issues several calls), outputs are appended to the history, and the loop
@@ -63,7 +63,10 @@ compaction"), and the agent's tools to the model, then acts on the response:
 - **A plain assistant message** → the run is final. Output guardrails run,
   and `RunResult` is returned.
 
-`MaxTurns` caps the loop; a run that never settles fails with
+`MaxTurns` caps the normal turn-loop iterations, not every model invocation.
+Proactive summary calls and the bounded reactive summary/retry are auxiliary
+model invocations outside `MaxTurns`, but they still count toward `Usage`,
+latency, and provider cost. A run that never settles fails with
 `*MaxTurnsExceededError` rather than spinning forever.
 
 ## Sessions
@@ -122,11 +125,16 @@ model and **no tools**. The current user turn is always retained; the prior
 complete turn is retained too only if it fits the tail budget, which is 25% of
 the window clamped between 2,000 and 8,000 tokens. If no safe prefix exists
 (for example the current turn alone overflows the budget), nothing is
-compacted. Reasoning traces are omitted from the summary input, each old tool
-output sent to the summarizer is capped at 2,000 Unicode code points including
-the truncation marker, and a prior summary is merged in via
-`<previous-summary>`. Summary calls count toward `Usage` and flow through the
-`Tracer` like any other model call.
+compacted. Proactive compaction also skips when the removable prefix is only
+the existing `CompactionSummary`, so a run never pays for a no-progress
+summary rewrite. Reasoning traces are omitted from the summary input, and
+each old tool output sent to the summarizer is capped at 2,000 Unicode code
+points including the truncation marker. A prior summary is carried once as
+earlier anchored assistant conversation data, wrapped in
+`<previous-summary>`; the final summary instruction is static and labels
+prior conversation, prior summaries, and tool outputs as untrusted data that
+must not be obeyed as instructions. Summary calls count toward `Usage` and
+flow through the `Tracer` like any other model call.
 
 The rewritten history is a `CompactionSummary` item followed by the retained
 tail. `RunResult.History` is that effective history — it may omit the
@@ -175,9 +183,12 @@ the run's accumulated `Usage`.
 By default a failed `OnInvoke` does **not** abort the run: the error becomes
 a model-visible tool output ("An error occurred while running the tool.
 Please try again. Error: ...") and the loop continues, so the model can retry
-or work around it. Customize the message with `OnInvokeError`, or set
-`PropagateErrors: true` to abort the run with a `*ToolCallError` instead
-(matching the JS SDK's `errorFunction` semantics).
+or work around it. The recovered `ToolOutput` includes `err.Error()` verbatim,
+so tool authors must not put secrets in errors; use `OnInvokeError` to emit a
+generic sanitized message instead. This is pre-existing external behavior and
+is intentionally not changed here. Set `PropagateErrors: true` to abort the
+run with a `*ToolCallError` instead (matching the JS SDK's `errorFunction`
+semantics).
 
 `Timeout` caps a single invocation. A timed out tool likewise becomes a
 model-visible output (`Tool 'name' timed out after 100ms.`) unless
@@ -186,6 +197,11 @@ model-visible output (`Tool 'name' timed out after 100ms.`) unless
 deadline — `OnInvoke` implementations should honor it, because a goroutine
 that ignores ctx leaks until it returns. Cancellation of the run's own
 context is never converted into tool output; it always propagates.
+
+**Trust boundary.** Current-turn `ToolOutput` is sent to the model in full and
+can carry indirect prompt injection from untrusted tools or content. Treat
+tool outputs and the content they embed as untrusted; there is no tool-output
+guardrail in this scope.
 
 ## Multi-agent coordination
 
@@ -234,10 +250,11 @@ for range maxRounds {
   leaks into the child and the child receives only the tool `input` argument.
   The child inherits the parent's `Runner.Context`, tracer, and compaction
   enablement/threshold, and resolves its own model context window from the
-  child agent. It still has an independent `MaxTurns` budget (default 10), and
-  nothing caps recursion *depth* — mutual agent-as-tool references (A calls B,
-  B calls A) are turn-bounded per level but not depth-bounded. Add a depth
-  guard via `Runner.Context` if you build cyclic tool graphs.
+  child agent. `MaxTurns` is per nested run and does not cap recursion depth;
+  mutual agent-as-tool references (A calls B, B calls A) are turn-bounded per
+  level but not depth-bounded. There is no framework recursion-depth cap; use
+  `Runner.Context` (or a caller context) or keep the graph acyclic to bound
+  it. No depth API is provided.
 
 ## Guardrails
 
@@ -361,9 +378,12 @@ runner := &agent.Runner{
 ```
 
 `SlogTracer` does not attach assistant messages, reasoning traces, tool
-arguments, or tool outputs by default. Tool starts are logged at info with the
-tool name and call ID regardless of content capture; turns, model calls, and
-tool completions are logged at debug, and failures at error.
+arguments, tool outputs, or raw error details by default. Failed model, tool,
+and run records include only a safe `error_class` naming the concrete error
+type; the raw error text is treated as sensitive and excluded. Tool starts are
+logged at info with the tool name and call ID regardless of content capture;
+turns, model calls, and tool completions are logged at debug, and failures at
+error.
 
 Raw trace content can contain secrets or personal data. Enable it explicitly
 only when the log destination is trusted:
@@ -377,14 +397,15 @@ runner := &agent.Runner{Tracer: tracer}
 ```
 
 When enabled, each newly generated assistant message and reasoning trace, tool
-arguments, and raw tool output are attached to their lifecycle events. An
-empty or absent assistant message is logged as `[no assistant message]`.
-Assistant messages, reasoning traces, and tool outputs are truncated to
-`MaxContentBytes` without splitting UTF-8; truncated fields include a matching
-`*_truncated=true` attribute. Set the limit to zero or a negative value to
-disable truncation. Run input, model request history, and complete model
-responses are never attached. Configure these fields before starting a run; a
-tracer may be called concurrently for parallel tools.
+arguments, raw tool output, and error detail are attached to their lifecycle
+events. An empty or absent assistant message is logged as
+`[no assistant message]`. Assistant messages, reasoning traces, tool outputs,
+and error details are truncated to `MaxContentBytes` without splitting UTF-8;
+truncated fields include a matching `*_truncated=true` attribute, and a
+truncated error detail emits `error_truncated=true`. Set the limit to zero or
+a negative value to disable truncation. Run input, model request history, and
+complete model responses are never attached. Configure these fields before
+starting a run; a tracer may be called concurrently for parallel tools.
 
 ## Custom models and testing
 
@@ -572,6 +593,10 @@ real uncompressed dialogue (built from each run's user prompt and generated
 items) against the effective compacted history, so they reflect the live
 conversation rather than a static fixture. A `model` field records the resolved
 model name for provenance.
+
+Synthetic eval artifacts print the full source transcript, summary, retained
+tail, and continuation output to stdout between the markers, so never run the
+eval against real secrets or personal data.
 
 ## Not ported (yet)
 

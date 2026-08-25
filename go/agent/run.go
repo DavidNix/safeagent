@@ -15,7 +15,10 @@ const DefaultMaxTurns = 10
 
 // Runner executes agent runs.
 type Runner struct {
-	// MaxTurns caps model invocations per run. Zero means DefaultMaxTurns.
+	// MaxTurns caps the normal turn-loop iterations per run, not every model
+	// invocation. Zero means DefaultMaxTurns. Proactive summary calls and the
+	// bounded reactive summary/retry are auxiliary model invocations outside
+	// MaxTurns but still count toward Usage, latency, and provider cost.
 	MaxTurns int
 	// CompactionThreshold is the fraction of the context window at which
 	// proactive compaction triggers before a normal model call. Zero selects
