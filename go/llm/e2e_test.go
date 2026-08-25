@@ -20,7 +20,7 @@ const (
 	e2eTimeout                       = 2 * time.Minute
 	e2eMaxCompletionTokens           = 32
 	e2eReasoningTokenBudget          = 256
-	e2eReasoningMaxCompletionTokens  = 768
+	e2eReasoningMaxCompletionTokens  = 2048
 	e2eStructuredMaxCompletionTokens = 128
 )
 
