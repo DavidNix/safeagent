@@ -108,7 +108,6 @@ func TestSession_RunEval(t *testing.T) {
 	// Cases run sequentially inside the parallel top-level test for
 	// deterministic marker ordering in stdout.
 	for _, tc := range fixtures.Cases {
-		tc := tc
 		t.Run(tc.Name, func(t *testing.T) {
 			artifact := runEvalCase(t, client, tc)
 			requireArtifact(t, artifact)

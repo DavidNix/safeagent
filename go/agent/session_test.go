@@ -144,11 +144,9 @@ func TestSession_Run(t *testing.T) {
 
 		var firstErr error
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, firstErr = sess.Run(t.Context(), "first")
-		}()
+		})
 
 		<-started // the first run is now blocked inside the model
 
@@ -181,11 +179,9 @@ func TestSession_Run(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		var firstErr error
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, firstErr = sess.Run(ctx, "first")
-		}()
+		})
 
 		<-started
 		cancel()
