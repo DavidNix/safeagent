@@ -1570,10 +1570,12 @@ func TestRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "final", result.FinalOutput)
 		require.Equal(t, []string{
+			"run_started:assistant",
 			"turn_started:1",
 			"model_call_ended",
 			"model_call_ended",
 			"model_call_ended",
+			"run_ended",
 		}, tracer.log())
 	})
 

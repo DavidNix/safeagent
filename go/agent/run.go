@@ -110,10 +110,11 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 			history = newHistory
 			result.NewItems = append(result.NewItems, summaryItem)
 		}
-		output, usage, reactiveSummary, history, err := r.completeTurn(ctx, rc, tracer, agent, instructions, history, settings)
+		output, usage, reactiveSummary, newHistory, err := r.completeTurn(ctx, rc, tracer, agent, instructions, history, settings)
 		if err != nil {
 			return nil, err
 		}
+		history = newHistory
 		rc.AddUsage(usage)
 		if reactiveSummary != nil {
 			result.NewItems = append(result.NewItems, reactiveSummary)
