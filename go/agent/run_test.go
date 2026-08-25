@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DavidNix/safeagent/go/agent"
 	"github.com/DavidNix/safeagent/go/llm"
@@ -834,7 +836,7 @@ func TestRunner_Run(t *testing.T) {
 	})
 
 	t.Run("invalid compaction thresholds return a user error before model work", func(t *testing.T) {
-		for _, ratio := range []float64{-1, 1, 2} {
+		for _, ratio := range []float64{-1, 1, 2, math.NaN()} {
 			t.Run(fmt.Sprintf("ratio %v", ratio), func(t *testing.T) {
 				model := &fakeModel{responses: []fakeModelResponse{
 					{Output: []agent.Item{agent.AssistantMessage("unused")}},
@@ -963,6 +965,76 @@ func TestRunner_Run(t *testing.T) {
 		require.Len(t, model.requests, 2)
 	})
 
+	t.Run("request estimate counts instructions and tool definitions over a three-turn history", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		tool := agent.Tool{
+			Name:        "big_tool",
+			Description: strings.Repeat("d", 8000),
+			OnInvoke: func(_ context.Context, _ *agent.RunContext, _ string) (string, error) {
+				return "ok", nil
+			},
+		}
+		ag := &agent.Agent{
+			Name:          "assistant",
+			Instructions:  strings.Repeat("i", 8000),
+			Model:         model,
+			ContextWindow: 3000,
+			Tools:         []agent.Tool{tool},
+		}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage("a0"),
+			agent.UserMessage("u1"),
+			agent.AssistantMessage("a1"),
+			agent.UserMessage("u2"),
+		})
+
+		require.NoError(t, err)
+		// The three-turn history alone would not reach the boundary; the bulky
+		// instructions and tool definition push the full-request estimate over.
+		require.Len(t, model.requests, 2)
+	})
+
+	t.Run("structured output schema alone can push the estimate over the boundary", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		// A large schema is projected as response_format and must count toward
+		// the estimate even though the history itself is tiny.
+		output := &llm.StructuredOutput{
+			Name:   "result",
+			Schema: json.RawMessage(strings.Repeat(" ", 10000)),
+		}
+		ag := &agent.Agent{
+			Name:          "assistant",
+			Instructions:  "Be helpful",
+			Model:         model,
+			ContextWindow: 1000,
+			ModelSettings: agent.ModelSettings{StructuredOutput: output},
+		}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage("a0"),
+			agent.UserMessage("u1"),
+			agent.AssistantMessage("a1"),
+			agent.UserMessage("u2"),
+		})
+
+		require.NoError(t, err)
+		// The base request is well under the 850-token boundary; only the
+		// ~2500-token schema projection crosses it, proving response_format is
+		// included in the estimate.
+		require.Len(t, model.requests, 2)
+	})
+
 	t.Run("summary call uses the active model without tools and does not consume a turn", func(t *testing.T) {
 		model := &fakeModel{responses: []fakeModelResponse{
 			{Output: []agent.Item{agent.AssistantMessage("summary")}, Usage: agent.Usage{Requests: 1, InputTokens: 9, OutputTokens: 4, TotalTokens: 13}},
@@ -1009,14 +1081,20 @@ func TestRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, model.requests, 2)
 
-		prompt := summaryPrompt(t, model.requests[0])
-		assertOrderedSummarySections(t, prompt)
-		require.Contains(t, prompt, "<previous-summary>")
-		require.Contains(t, prompt, "prior summary facts")
-		require.Contains(t, prompt, "</previous-summary>")
-		require.Equal(t, 1, strings.Count(prompt, "prior summary facts"))
-		require.Contains(t, prompt, "stale")
-		require.Contains(t, prompt, "preserve")
+		instruction := summaryInstruction(t, model.requests[0])
+		assertOrderedSummarySections(t, instruction)
+		require.Contains(t, instruction, "<previous-summary>")
+		require.Contains(t, instruction, "prior summary facts")
+		require.Contains(t, instruction, "</previous-summary>")
+		require.Equal(t, 1, strings.Count(instruction, "prior summary facts"))
+		require.Contains(t, instruction, "stale")
+		require.Contains(t, instruction, "preserve")
+
+		// The prior summary is carried only in the instruction, not duplicated
+		// as a separate conversation message.
+		for _, it := range summaryConversation(t, model.requests[0]) {
+			require.NotEqual(t, agent.Item(agent.Message{Role: agent.RoleAssistant, Content: "prior summary facts"}), it)
+		}
 
 		// The prior summary is replaced, not repeated, in the rewritten history.
 		require.NotContains(t, model.requests[1].Input, agent.Item(agent.Message{Role: agent.RoleAssistant, Content: "prior summary facts"}))
@@ -1133,6 +1211,97 @@ func TestRunner_Run(t *testing.T) {
 		require.True(t, hasOutput, "tool output must be retained")
 	})
 
+	t.Run("summary input preserves role order and tool correlation", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("old user"),
+			agent.AssistantMessage("old assistant"),
+			agent.ToolCall{ID: "call_9", Name: "inspect", Arguments: `{"q":"x"}`},
+			agent.ToolOutput{CallID: "call_9", Name: "inspect", Output: "tool result"},
+			agent.UserMessage(strings.Repeat("a", 20000)),
+			agent.UserMessage("u2"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+
+		// The older prefix is converted to role-preserving messages in order,
+		// with the tool call and its correlated output intact.
+		conv := summaryConversation(t, model.requests[0])
+		require.Equal(t, []agent.Item{
+			agent.Message{Role: agent.RoleUser, Content: "old user"},
+			agent.Message{Role: agent.RoleAssistant, Content: "old assistant"},
+			agent.ToolCall{ID: "call_9", Name: "inspect", Arguments: `{"q":"x"}`},
+			agent.ToolOutput{CallID: "call_9", Name: "inspect", Output: "tool result"},
+		}, conv)
+	})
+
+	t.Run("tail selection compacts when the older turn is huge and the current turn is small", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		result, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage(strings.Repeat("a", 20000)),
+			agent.UserMessage("u1"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+		_, ok := result.History[0].(agent.CompactionSummary)
+		require.True(t, ok, "huge older turn must be compacted")
+		require.Equal(t, []agent.Item{agent.UserMessage("u1")}, result.History[1:])
+	})
+
+	t.Run("tail selection keeps both small turns so no prefix is removed", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{
+			Name:          "assistant",
+			Instructions:  strings.Repeat("i", 12000),
+			Model:         model,
+			ContextWindow: 2000,
+		}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage("a0"),
+			agent.UserMessage("u1"),
+		})
+
+		require.NoError(t, err)
+		// The bulky instructions cross the threshold, but both turns fit the
+		// tail budget and no removable prefix exists, so compaction is skipped.
+		require.Len(t, model.requests, 1)
+	})
+
+	t.Run("tail selection leaves an oversized current turn unchanged", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		result, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage(strings.Repeat("x", 20000)),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 1)
+		require.Len(t, result.History, 1)
+	})
+
 	t.Run("summary input truncates old tool output and omits reasoning", func(t *testing.T) {
 		big := strings.Repeat("o", 5000)
 		model := &fakeModel{responses: []fakeModelResponse{
@@ -1155,11 +1324,57 @@ func TestRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, model.requests, 2)
 
-		prompt := summaryPrompt(t, model.requests[0])
-		require.NotContains(t, prompt, "top-secret-reasoning")
-		require.NotContains(t, prompt, big)
-		require.Contains(t, prompt, strings.Repeat("o", 2000))
-		require.Contains(t, prompt, "truncated")
+		conv := summaryConversation(t, model.requests[0])
+		var output string
+		for _, it := range conv {
+			if to, ok := it.(agent.ToolOutput); ok {
+				output = to.Output
+			}
+		}
+		require.NotEmpty(t, output, "truncated tool output must be retained")
+		require.NotContains(t, output, big)
+		require.Contains(t, output, "truncated")
+		require.True(t, strings.HasPrefix(output, strings.Repeat("o", 2000)))
+		require.NotContains(t, summaryInstruction(t, model.requests[0]), "top-secret-reasoning")
+		for _, it := range conv {
+			require.NotEqual(t, agent.Item(agent.Reasoning{Content: "top-secret-reasoning"}), it)
+		}
+	})
+
+	t.Run("summary input truncates multibyte tool output on rune boundaries", func(t *testing.T) {
+		big := strings.Repeat("é", 2500) // 2 bytes each; must be cut on rune boundaries
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("summary")}},
+			{Output: []agent.Item{agent.AssistantMessage("final")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		runner := &agent.Runner{MaxTurns: 1}
+
+		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
+			agent.UserMessage("u0"),
+			agent.AssistantMessage("a0"),
+			agent.ToolCall{ID: "call_1", Name: "inspect", Arguments: "{}"},
+			agent.ToolOutput{CallID: "call_1", Name: "inspect", Output: big},
+			agent.UserMessage(strings.Repeat("a", 20000)),
+			agent.UserMessage("u2"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, model.requests, 2)
+
+		conv := summaryConversation(t, model.requests[0])
+		var output string
+		for _, it := range conv {
+			if to, ok := it.(agent.ToolOutput); ok {
+				output = to.Output
+			}
+		}
+		require.True(t, utf8.ValidString(output), "truncated output must be valid UTF-8")
+		require.Equal(t, 2000, utf8.RuneCountInString(output), "truncated output must be capped at 2000 runes")
+		require.NotContains(t, output, big)
+		require.Contains(t, output, "truncated")
+		require.True(t, strings.HasPrefix(output, strings.Repeat("é", 2000)))
+		require.NotContains(t, output, strings.Repeat("é", 2001))
 	})
 
 	t.Run("e2e local client", func(t *testing.T) {
@@ -1348,20 +1563,26 @@ func compactibleInput() []agent.Item {
 	}
 }
 
-// summaryPrompt extracts the summary prompt from the captured summary request:
-// a single user message with no tools.
-func summaryPrompt(t *testing.T, req capturedModelRequest) string {
+// summaryInstruction returns the final canonical summary instruction user
+// message, which must be the last message in the summary request.
+func summaryInstruction(t *testing.T, req capturedModelRequest) string {
 	t.Helper()
 	require.Empty(t, req.Tools, "summary request must carry no tools")
-	var b strings.Builder
-	for _, it := range req.Input {
-		if m, ok := it.(agent.Message); ok && m.Role == agent.RoleUser {
-			b.WriteString(m.Content)
-		}
-	}
-	prompt := b.String()
-	require.NotEmpty(t, prompt)
-	return prompt
+	require.NotEmpty(t, req.Input)
+	last := req.Input[len(req.Input)-1]
+	m, ok := last.(agent.Message)
+	require.True(t, ok, "final summary message must be a user message")
+	require.Equal(t, agent.RoleUser, m.Role)
+	return m.Content
+}
+
+// summaryConversation returns the role-preserving conversation messages that
+// precede the final summary instruction.
+func summaryConversation(t *testing.T, req capturedModelRequest) []agent.Item {
+	t.Helper()
+	require.Empty(t, req.Tools, "summary request must carry no tools")
+	require.NotEmpty(t, req.Input)
+	return req.Input[:len(req.Input)-1]
 }
 
 func assertOrderedSummarySections(t *testing.T, prompt string) {

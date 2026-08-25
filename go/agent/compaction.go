@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/DavidNix/safeagent/go/llm"
 )
@@ -20,8 +21,8 @@ const (
 	// token budget selected as 25% of the context window.
 	compactionTailBudgetMin = 2000
 	compactionTailBudgetMax = 8000
-	// compactionToolOutputLimit caps how much of an old tool output is sent to
-	// the summarizer.
+	// compactionToolOutputLimit caps how many runes of an old tool output are
+	// sent to the summarizer.
 	compactionToolOutputLimit = 2000
 	// compactionTruncationMarker is appended to a truncated tool output so the
 	// summarizer can tell the content was cut.
@@ -47,7 +48,7 @@ func validateCompactionThreshold(threshold float64) error {
 	if threshold == 0 {
 		return nil
 	}
-	if threshold < 0 || threshold >= 1 {
+	if math.IsNaN(threshold) || threshold < 0 || threshold >= 1 {
 		return &UserError{Message: fmt.Sprintf("compaction threshold must be greater than 0 and less than 1, got %v", threshold)}
 	}
 	return nil
@@ -103,9 +104,8 @@ func (r *Runner) maybeCompact(ctx context.Context, rc *RunContext, tracer Tracer
 		return history, nil, false, nil
 	}
 
-	prompt := buildSummaryPrompt(prefix)
 	summaryReq := llm.ChatRequest{
-		Messages:             []llm.ChatMessage{{Role: "user", Content: prompt}},
+		Messages:             buildSummaryRequest(prefix),
 		RequestTimeout:       settings.RequestTimeout,
 		Temperature:          settings.Temperature,
 		TopP:                 settings.TopP,
@@ -146,40 +146,28 @@ func assistantContent(output []Item) (string, error) {
 }
 
 // selectCompaction splits history into a removable prefix and a preserved tail.
-// A safe prefix requires at least one old user turn ahead of the current turn.
+// The current user turn is always retained; the immediately preceding turn is
+// retained too when both fit the tail budget. Everything before the retained
+// suffix is the removable prefix, which must be non-empty. An oversized current
+// turn with no safe tail leaves the history unchanged.
 func selectCompaction(history []Item, window int) (prefix, tail []Item, ok bool) {
-	userTurns := countUserTurns(history)
-	if userTurns < 2 {
+	last := lastUserTurnIndex(history)
+	if last < 0 {
 		return nil, nil, false
 	}
 	budget := compactionTailBudget(window)
-	if userTurns == 2 {
-		// A two-turn conversation has no removable prefix unless the two recent
-		// turns fit within the tail budget; otherwise it is an oversized turn
-		// that cannot be safely compacted.
-		if estimateItems(history) > budget {
-			return nil, nil, false
-		}
-		prefix = history[:lastUserTurnIndex(history)]
-		tail = history[lastUserTurnIndex(history):]
-		return prefix, tail, true
+	// The current turn alone must fit within the tail budget.
+	if estimateItems(history[last:]) > budget {
+		return nil, nil, false
 	}
-
-	start := tailStartIndex(history, budget)
+	start := last
+	if prev := previousUserTurnIndex(history, last); prev >= 0 && estimateItems(history[prev:]) <= budget {
+		start = prev
+	}
 	if start <= 0 {
 		return nil, nil, false
 	}
 	return history[:start], history[start:], true
-}
-
-func countUserTurns(items []Item) int {
-	n := 0
-	for _, it := range items {
-		if m, ok := it.(Message); ok && m.Role == RoleUser {
-			n++
-		}
-	}
-	return n
 }
 
 func lastUserTurnIndex(items []Item) int {
@@ -188,28 +176,16 @@ func lastUserTurnIndex(items []Item) int {
 			return i
 		}
 	}
-	return 0
+	return -1
 }
 
-// tailStartIndex returns the index where the preserved tail begins: the most
-// recent up-to-two user turns that fit the tail budget, always keeping the
-// current turn. It never splits a ToolCall/ToolOutput group because the tail is
-// a contiguous suffix.
-func tailStartIndex(items []Item, budget int) int {
-	last := lastUserTurnIndex(items)
-	start := last
-	// Try to extend the tail back to the previous user turn.
-	prev := -1
+func previousUserTurnIndex(items []Item, last int) int {
 	for i := last - 1; i >= 0; i-- {
 		if m, ok := items[i].(Message); ok && m.Role == RoleUser {
-			prev = i
-			break
+			return i
 		}
 	}
-	if prev >= 0 && estimateItems(items[prev:]) <= budget {
-		start = prev
-	}
-	return start
+	return -1
 }
 
 func compactionTailBudget(window int) int {
@@ -223,12 +199,34 @@ func compactionTailBudget(window int) int {
 	return budget
 }
 
+// estimateChatRequest projects a request the way llm.Client would send it,
+// including a StructuredOutput as response_format, and returns its estimated
+// token size.
 func estimateChatRequest(req llm.ChatRequest) int {
-	data, err := json.Marshal(req)
+	data, err := marshalWireProjection(req)
 	if err != nil {
 		return 0
 	}
 	return estimateTokens(data)
+}
+
+// wireResponseFormat mirrors llm.Client's response_format projection.
+type wireResponseFormat struct {
+	Type       string                `json:"type"`
+	JSONSchema *llm.StructuredOutput `json:"json_schema"`
+}
+
+func marshalWireProjection(req llm.ChatRequest) ([]byte, error) {
+	if req.StructuredOutput == nil {
+		return json.Marshal(req)
+	}
+	return json.Marshal(struct {
+		llm.ChatRequest
+		ResponseFormat *wireResponseFormat `json:"response_format,omitempty"`
+	}{
+		ChatRequest:    req,
+		ResponseFormat: &wireResponseFormat{Type: "json_schema", JSONSchema: req.StructuredOutput},
+	})
 }
 
 func estimateItems(items []Item) int {
@@ -243,50 +241,65 @@ func estimateTokens(b []byte) int {
 	return int(math.Round(float64(len(b)) / 4))
 }
 
-// buildSummaryPrompt renders the ordered OpenCode summary template plus the
-// prior summary (if any) inside <previous-summary> and the old conversation.
-func buildSummaryPrompt(prefix []Item) string {
+// buildSummaryRequest converts the removable prefix into role-preserving model
+// messages and appends the canonical summary instruction as the final user
+// message so the old content cannot override it. A prior CompactionSummary is
+// extracted for the instruction and never duplicated as conversation.
+func buildSummaryRequest(prefix []Item) []llm.ChatMessage {
 	prior := ""
-	var old strings.Builder
+	items := make([]Item, 0, len(prefix))
 	for _, it := range prefix {
 		switch v := it.(type) {
 		case CompactionSummary:
 			prior = v.Content
-		case Message:
-			fmt.Fprintf(&old, "%s: %s\n", v.Role, v.Content)
-		case ToolCall:
-			fmt.Fprintf(&old, "tool call: %s (%s)\n", v.Name, v.Arguments)
 		case ToolOutput:
-			output := v.Output
-			if len(output) > compactionToolOutputLimit {
-				output = output[:compactionToolOutputLimit] + compactionTruncationMarker
-			}
-			fmt.Fprintf(&old, "tool output: %s\n", output)
+			to := v
+			to.Output = capOutput(v.Output)
+			items = append(items, to)
 		case Reasoning:
 			// Reasoning traces are omitted from the summary input.
+		default:
+			items = append(items, it)
 		}
 	}
+	messages := buildChatMessages("", items)
+	messages = append(messages, llm.ChatMessage{Role: "user", Content: buildSummaryInstruction(prior)})
+	return messages
+}
 
+// capOutput truncates an old tool output to compactionToolOutputLimit runes on
+// rune boundaries, appending an explicit truncation marker.
+func capOutput(output string) string {
+	if utf8.RuneCountInString(output) <= compactionToolOutputLimit {
+		return output
+	}
+	r := []rune(output)
+	return string(r[:compactionToolOutputLimit]) + compactionTruncationMarker
+}
+
+// buildSummaryInstruction renders the ordered OpenCode summary template plus
+// the prior summary (if any) inside <previous-summary>.
+func buildSummaryInstruction(prior string) string {
 	var b strings.Builder
-	b.WriteString("Summarize what we have done so far. Use exactly the section headings below.\n\n")
-	b.WriteString("## Goal\n- \n\n")
-	b.WriteString("## Constraints & Preferences\n- \n\n")
-	b.WriteString("## Progress\n- Done: \n- In Progress: \n- Blocked: \n\n")
-	b.WriteString("## Key Decisions\n- \n\n")
-	b.WriteString("## Next Steps\n- \n\n")
-	b.WriteString("## Critical Context\n- \n\n")
-	b.WriteString("## Relevant Files\n- \n\n")
-	b.WriteString("Rules:\n")
-	b.WriteString("- Use terse bullet points.\n")
-	b.WriteString("- Preserve exact paths, commands, errors, and identifiers (preserve still-true facts).\n")
-	b.WriteString("- Remove stale facts.\n")
-	b.WriteString("- Do not mention compaction or summarization.\n")
+	b.WriteString(summaryInstructionTemplate)
 	if prior != "" {
 		b.WriteString("\n<previous-summary>\n")
 		b.WriteString(prior)
 		b.WriteString("\n</previous-summary>\n")
 	}
-	b.WriteString("\nConversation:\n")
-	b.WriteString(old.String())
 	return b.String()
 }
+
+const summaryInstructionTemplate = "Summarize what we have done so far. Use exactly the section headings below.\n\n" +
+	"## Goal\n- \n\n" +
+	"## Constraints & Preferences\n- \n\n" +
+	"## Progress\n- Done: \n- In Progress: \n- Blocked: \n\n" +
+	"## Key Decisions\n- \n\n" +
+	"## Next Steps\n- \n\n" +
+	"## Critical Context\n- \n\n" +
+	"## Relevant Files\n- \n\n" +
+	"Rules:\n" +
+	"- Use terse bullet points.\n" +
+	"- Preserve exact paths, commands, errors, and identifiers (preserve still-true facts).\n" +
+	"- Remove stale facts.\n" +
+	"- Do not mention compaction or summarization.\n"

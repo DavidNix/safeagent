@@ -68,44 +68,65 @@ func TestSession_Run(t *testing.T) {
 
 	t.Run("session commits and reuses effective compacted history", func(t *testing.T) {
 		model := &fakeModel{responses: []fakeModelResponse{
-			{Output: []agent.Item{agent.AssistantMessage(strings.Repeat("a", 8000))}}, // run 1 normal
-			{Output: []agent.Item{agent.AssistantMessage("second final")}},            // run 2 normal
-			{Output: []agent.Item{agent.AssistantMessage("summary three")}},           // run 3 summary
-			{Output: []agent.Item{agent.AssistantMessage("third final")}},             // run 3 normal
-			{Output: []agent.Item{agent.AssistantMessage("fourth final")}},            // run 4 normal
+			{Output: []agent.Item{agent.AssistantMessage("first reply")}},  // run 1 normal
+			{Output: []agent.Item{agent.AssistantMessage("second reply")}}, // run 2 normal
+			{Output: []agent.Item{agent.AssistantMessage(strings.Repeat("a", 8000))}}, // run 3 normal
+			{Output: []agent.Item{agent.AssistantMessage("summary four")}},  // run 4 summary
+			{Output: []agent.Item{agent.AssistantMessage("fourth final")}},  // run 4 normal
+			{Output: []agent.Item{agent.AssistantMessage("fifth final")}},   // run 5 normal
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
 		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
 
-		// Run 1 is a single small turn; no removable prefix, no compaction.
-		_, err := sess.Run(t.Context(), "first")
-		require.NoError(t, err)
-		require.Len(t, model.requests, 1)
+		// Runs 1-3 are small turns with no removable prefix.
+		for _, msg := range []string{"first", "second", "third"} {
+			_, err := sess.Run(t.Context(), msg)
+			require.NoError(t, err)
+		}
+		require.Len(t, model.requests, 3)
 
-		// Run 2 has only two user turns, so there is still no removable prefix.
-		_, err = sess.Run(t.Context(), "second")
+		// Run 4 carries the big run-3 reply into the committed history, which
+		// crosses the threshold and produces a removable prefix, so it compacts
+		// once (summary + normal call).
+		res4, err := sess.Run(t.Context(), "fourth")
 		require.NoError(t, err)
-		require.Len(t, model.requests, 2)
-
-		// Run 3 reaches three user turns and the big assistant reply crosses the
-		// threshold, so it compacts once (summary + normal call).
-		res3, err := sess.Run(t.Context(), "third")
-		require.NoError(t, err)
-		require.Equal(t, "third final", res3.FinalOutput)
-		require.Len(t, model.requests, 4)
+		require.Equal(t, "fourth final", res4.FinalOutput)
+		require.Len(t, model.requests, 5)
 
 		hist := sess.History()
 		cs, ok := hist[0].(agent.CompactionSummary)
 		require.True(t, ok)
-		require.Equal(t, "summary three", cs.Content)
+		require.Equal(t, "summary four", cs.Content)
 
-		// Run 4 replays the committed effective history: the summary pair is
+		// Run 5 replays the committed effective history: the summary pair is
 		// serialized into the request instead of the old full conversation.
-		_, err = sess.Run(t.Context(), "fourth")
+		_, err = sess.Run(t.Context(), "fifth")
 		require.NoError(t, err)
-		require.Len(t, model.requests, 5)
-		require.Contains(t, model.requests[4].Input, agent.Item(agent.UserMessage("What did we do so far?")))
-		require.Contains(t, model.requests[4].Input, agent.Item(agent.AssistantMessage("summary three")))
+		require.Len(t, model.requests, 6)
+		require.Contains(t, model.requests[5].Input, agent.Item(agent.UserMessage("What did we do so far?")))
+		require.Contains(t, model.requests[5].Input, agent.Item(agent.AssistantMessage("summary four")))
+	})
+
+	t.Run("normal-call failure after a successful summary commits nothing", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage(strings.Repeat("a", 8000))}}, // run 1 normal
+			{Output: []agent.Item{agent.AssistantMessage("summary two")}},             // run 2 summary succeeds
+			// run 2 normal call returns an error (no scripted response)
+		}}
+		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
+		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
+
+		_, err := sess.Run(t.Context(), "first")
+		require.NoError(t, err)
+		require.Equal(t, []agent.Item{agent.UserMessage("first"), agent.AssistantMessage(strings.Repeat("a", 8000))}, sess.History())
+
+		// Run 2 triggers compaction: the summary call succeeds, then the normal
+		// call fails. The run must not commit the summary or any partial state.
+		_, err = sess.Run(t.Context(), "second")
+		require.Error(t, err)
+		require.Len(t, model.requests, 2) // summary call ran; normal call failed
+
+		require.Equal(t, []agent.Item{agent.UserMessage("first"), agent.AssistantMessage(strings.Repeat("a", 8000))}, sess.History())
 	})
 
 	t.Run("overlapping run returns typed busy error without blocking model work", func(t *testing.T) {
