@@ -1,5 +1,10 @@
 # Reactive Context Compaction
 
+> **Superseded.** This plan is historical. The parent issue
+> [https://github.com/DavidNix/safeagent/issues/2](https://github.com/DavidNix/safeagent/issues/2)
+> is the single source of truth for context compaction. Do not treat the phase
+> details below as current; preserve them here only as a historical record.
+
 ## 1. Problem statement
 
 SafeAgent sends the full in-memory history on each model turn and stops when a provider rejects that history for exceeding its context window. Long tool-driven runs therefore fail instead of preserving their active task and continuing. The runtime needs bounded, automatic recovery that works with OpenRouter and vLLM without requiring proactive token limits or a session database.

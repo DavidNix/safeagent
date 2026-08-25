@@ -54,8 +54,8 @@ result, err := runner.Run(ctx, assistant, "hello")
 ## The run loop
 
 One **turn** is one model invocation. Each turn the runner sends the system
-instructions, the full item history, and the agent's tools to the model, then
-acts on the response:
+instructions, the *effective* item history (see "Context window and
+compaction"), and the agent's tools to the model, then acts on the response:
 
 - **Tool calls** → every named tool is invoked (concurrently when the model
   issues several calls), outputs are appended to the history, and the loop
@@ -65,6 +65,87 @@ acts on the response:
 
 `MaxTurns` caps the loop; a run that never settles fails with
 `*MaxTurnsExceededError` rather than spinning forever.
+
+## Sessions
+
+`Session` owns the effective conversation history across repeated calls
+against a single agent. It is in-memory and process-local: it has no durable
+storage and nothing is recovered after a process restart.
+
+```go
+runner := &agent.Runner{MaxTurns: 5}
+session := runner.NewSession(assistant)
+
+first, err := session.Run(ctx, "Hello")
+second, err := session.Run(ctx, "And then?")
+```
+
+`NewSession` binds exactly one `Agent` and one `Runner`. Each `Run` treats its
+input as an ordinary user turn appended to the session's committed history. A
+successful run commits the resulting effective history (see "Context window
+and compaction") so the next call continues where the previous one left off.
+`History()` returns a defensive copy and is safe to call before the first run.
+
+`Session` serializes concurrent work: an overlapping `Run` on the same session
+fails fast with a typed `*SessionBusyError` instead of blocking. Runs are
+atomic — on error, cancellation, a guardrail tripwire, a fatal tool failure, a
+failed summary call, or a failed retry, the committed history is left
+unchanged. There is no durable storage or restart recovery; retain anything
+you need across processes yourself.
+
+## Context window and compaction
+
+Automatic compaction keeps long tool-driven runs bounded by summarizing an old
+prefix of the conversation instead of letting it grow until a provider rejects
+it.
+
+### Context window resolution
+
+Compaction needs a context window in tokens. A positive `Agent.ContextWindow`
+override always wins. Otherwise, if the model implements the optional
+`ContextWindowModel` capability, its window is discovered from the provider.
+Discovery failure is logged and treated as unknown — ordinary calls still
+proceed, and reactive recovery (below) falls back to a 2,000-token minimum
+tail budget.
+
+### Proactive compaction
+
+Proactive compaction is enabled by default and runs before a normal model call
+once the estimated full request — system instructions, effective history, tool
+definitions and schemas, and settings — reaches the compaction threshold. Set
+`Runner.CompactionThreshold` to change the fraction of the window that
+triggers it; the zero value selects the default of 0.85, and an explicit value
+must be strictly between 0 and 1.
+
+When triggered, the runner summarizes the removable prefix with the active
+model and **no tools**. The current user turn is always retained; the prior
+complete turn is retained too only if it fits the tail budget, which is 25% of
+the window clamped between 2,000 and 8,000 tokens. If no safe prefix exists
+(for example the current turn alone overflows the budget), nothing is
+compacted. Reasoning traces are omitted from the summary input, each old tool
+output sent to the summarizer is capped at 2,000 Unicode code points including
+the truncation marker, and a prior summary is merged in via
+`<previous-summary>`. Summary calls count toward `Usage` and flow through the
+`Tracer` like any other model call.
+
+The rewritten history is a `CompactionSummary` item followed by the retained
+tail. `RunResult.History` is that effective history — it may omit the
+summarized prefix — while `RunResult.NewItems` keeps generated items in
+chronological order, including each `CompactionSummary`.
+
+### Reactive recovery
+
+If a normal call fails because the provider rejected the request as exceeding
+the model's context window, the runner recovers instead of returning the
+error. Provider circuit-breaker fallbacks are exhausted first; only then does
+the runner attempt at most one compaction and one retry for the entire run.
+`Runner.DisableCompaction` disables both proactive compaction and reactive
+recovery.
+
+Reactive recovery behaves like proactive compaction: with no removable prefix
+the original overflow is returned, and a summary or retry that itself
+overflows is also returned as the original overflow. A failed recovery commits
+no partial history.
 
 ## Tools
 
@@ -148,11 +229,15 @@ for range maxRounds {
 
 ### Caveats
 
-- **Nested runs get fresh budgets.** `AsTool` starts a new `Runner` with its
-  own default `MaxTurns`, and nothing caps recursion *depth*. Mutual
-  agent-as-tool references (A calls B, B calls A) are turn-bounded per level
-  but not depth-bounded. Add a depth guard via `Runner.Context` if you build
-  cyclic tool graphs.
+- **Each `AsTool` invocation is an isolated run.** It starts a fresh child
+  `Runner` with its own effective history, so no parent conversation history
+  leaks into the child and the child receives only the tool `input` argument.
+  The child inherits the parent's `Runner.Context`, tracer, and compaction
+  enablement/threshold, and resolves its own model context window from the
+  child agent. It still has an independent `MaxTurns` budget (default 10), and
+  nothing caps recursion *depth* — mutual agent-as-tool references (A calls B,
+  B calls A) are turn-bounded per level but not depth-bounded. Add a depth
+  guard via `Runner.Context` if you build cyclic tool graphs.
 
 ## Guardrails
 
@@ -240,10 +325,16 @@ SDK's `resetToolChoice`).
 
 ## Results, usage, and errors
 
-`RunResult` carries `FinalOutput`, `NewItems` (everything generated),
-`History` (input + generated), aggregated `Usage` (requests and token counts
-across all model calls, including nested agent-as-tool runs), and the
-guardrail results.
+`RunResult` carries `FinalOutput`, `NewItems` (generated items in chronological
+order, including any `CompactionSummary`), effective `History` (the history to
+continue from — after compaction it is a summary plus the retained tail and
+may omit the summarized prefix, so it is not always input plus generated),
+aggregated `Usage` (requests and token counts across all model calls,
+including nested agent-as-tool runs and compaction summary/retry calls), and
+the guardrail results.
+
+To continue a conversation, use a `Session`, or pass the previous
+`result.History` plus the next user message to `Runner.RunItems`.
 
 Failures are typed — match with `errors.As`: `*MaxTurnsExceededError`,
 `*ModelBehaviorError` (e.g. the model called a nonexistent tool),
@@ -449,9 +540,39 @@ dialect; pass it through
 `llm.WithExtraFields(map[string]any{"reasoning_effort": "high"})` on a
 dialect-less client.
 
+## Live evaluation
+
+An opt-in end-to-end eval exercises compaction against a real model. It is
+gated so the normal test suite stays offline: ordinary `make test` runs with
+`-short` and never makes network calls.
+
+Run it from the repository root:
+
+```bash
+SAFEAGENT_RUN_EVALS=1 OPENROUTER_API_KEY="$OPENROUTER_API_KEY" make -C go eval
+```
+
+The `eval` target fails fast with a clear message unless `SAFEAGENT_RUN_EVALS`
+is exactly `1` and `OPENROUTER_API_KEY` is non-empty; it never prints the
+credential. Set `SAFEAGENT_EVAL_MODEL` to override the default OpenRouter
+model (`qwen/qwen3.6-35b-a3b`). The target runs only `TestSession_RunEval` for
+`./agent` — never the full suite — with a generous 45-minute timeout for seven
+sequential live cases.
+
+The eval fixtures cover goal continuity, changed requirements, exact paths and
+errors, pending work, noisy tool output, tool-pair integrity, and repeated
+compaction. For each case the test forces proactive compaction, asks a
+recall-dependent follow-up through the same session, and emits exactly one
+compact JSON object between literal standalone `SAFEAGENT_EVAL_BEGIN` and
+`SAFEAGENT_EVAL_END` lines. Each artifact carries the schema version, case
+name, source transcript, expected facts, forbidden claims, scoring rubric,
+summary, retained tail, continuation prompt and output, usage, and before/after
+token estimates for an external judge.
+
 ## Not ported (yet)
 
-Streaming, sessions/memory, MCP servers, structured output types,
+Streaming, durable session persistence (only an in-memory `Session` is
+provided), MCP servers, structured output types,
 `toolUseBehavior` (stop-on-first-tool and friends), human-in-the-loop
 interruptions, OpenAI dashboard trace export, and the Responses API transport.
 The `Model` interface is the seam for most of these.
