@@ -6,23 +6,21 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/DavidNix/safeagent/go/agent"
 	"github.com/DavidNix/safeagent/go/llm"
 	"github.com/stretchr/testify/require"
 )
 
-// blockingModel blocks its first Complete call until the release channel is
-// closed or the context is done, then always returns the scripted response.
+// blockingModel blocks Complete until the release channel is closed or the
+// context is done, then returns the scripted response.
 type blockingModel struct {
-	once    sync.Once
-	started chan struct{}
 	release chan struct{}
 	resp    *llm.ChatResponse
 }
 
 func (m *blockingModel) Complete(ctx context.Context, _ llm.ChatRequest) (*llm.ChatResponse, error) {
-	m.once.Do(func() { close(m.started) })
 	select {
 	case <-m.release:
 		return m.resp, nil
@@ -132,69 +130,66 @@ func TestSession_Run(t *testing.T) {
 	})
 
 	t.Run("overlapping run returns typed busy error without blocking model work", func(t *testing.T) {
-		started := make(chan struct{})
-		release := make(chan struct{})
-		blocking := &blockingModel{
-			started: started,
-			release: release,
-			resp:    chatResponseFromItems(fakeModelResponse{Output: []agent.Item{agent.AssistantMessage("done")}}),
-		}
-		ag := &agent.Agent{Name: "assistant", Model: blocking}
-		sess := (&agent.Runner{}).NewSession(ag)
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			blocking := &blockingModel{
+				release: release,
+				resp:    chatResponseFromItems(fakeModelResponse{Output: []agent.Item{agent.AssistantMessage("done")}}),
+			}
+			ag := &agent.Agent{Name: "assistant", Model: blocking}
+			sess := (&agent.Runner{}).NewSession(ag)
 
-		var firstErr error
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			_, firstErr = sess.Run(t.Context(), "first")
+			var firstErr error
+			go func() {
+				_, firstErr = sess.Run(t.Context(), "first")
+			}()
+			synctest.Wait() // the first run is now blocked inside the model
+
+			// A second run fails fast with a typed busy error while the first run
+			// is still executing model work.
+			var busy *agent.SessionBusyError
+			_, err := sess.Run(t.Context(), "second")
+			require.ErrorAs(t, err, &busy)
+
+			close(release)
+			synctest.Wait()
+			require.NoError(t, firstErr)
+
+			// Once the in-flight run finishes, another run can proceed.
+			_, err = sess.Run(t.Context(), "third")
+			require.NoError(t, err)
 		})
-
-		<-started // the first run is now blocked inside the model
-
-		// A second run fails fast with a typed busy error while the first run
-		// is still executing model work.
-		var busy *agent.SessionBusyError
-		_, err := sess.Run(t.Context(), "second")
-		require.ErrorAs(t, err, &busy)
-
-		close(release) // let the first run finish
-		wg.Wait()
-		require.NoError(t, firstErr)
-
-		// Once the in-flight run finishes, another run can proceed.
-		_, err = sess.Run(t.Context(), "third")
-		require.NoError(t, err)
 	})
 
 	t.Run("cancellation cleans up and does not commit history", func(t *testing.T) {
-		started := make(chan struct{})
-		release := make(chan struct{})
-		blocking := &blockingModel{
-			started: started,
-			release: release,
-			resp:    chatResponseFromItems(fakeModelResponse{Output: []agent.Item{agent.AssistantMessage("done")}}),
-		}
-		ag := &agent.Agent{Name: "assistant", Model: blocking}
-		sess := (&agent.Runner{}).NewSession(ag)
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			blocking := &blockingModel{
+				release: release,
+				resp:    chatResponseFromItems(fakeModelResponse{Output: []agent.Item{agent.AssistantMessage("done")}}),
+			}
+			ag := &agent.Agent{Name: "assistant", Model: blocking}
+			sess := (&agent.Runner{}).NewSession(ag)
 
-		ctx, cancel := context.WithCancel(t.Context())
-		var firstErr error
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			_, firstErr = sess.Run(ctx, "first")
+			ctx, cancel := context.WithCancel(t.Context())
+			var firstErr error
+			go func() {
+				_, firstErr = sess.Run(ctx, "first")
+			}()
+
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			require.ErrorIs(t, firstErr, context.Canceled)
+
+			// The cancelled run committed nothing.
+			require.Empty(t, sess.History())
+
+			// A later run can proceed after the cancelled run is cleaned up.
+			close(release)
+			_, err := sess.Run(t.Context(), "second")
+			require.NoError(t, err)
 		})
-
-		<-started
-		cancel()
-		wg.Wait()
-		require.ErrorIs(t, firstErr, context.Canceled)
-
-		// The cancelled run committed nothing.
-		require.Empty(t, sess.History())
-
-		// A later run can proceed after the cancelled run is cleaned up.
-		close(release)
-		_, err := sess.Run(t.Context(), "second")
-		require.NoError(t, err)
 	})
 
 	t.Run("model cancelling the context right before success is not committed", func(t *testing.T) {

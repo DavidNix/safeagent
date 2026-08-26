@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -397,52 +398,56 @@ func TestRunner_Run(t *testing.T) {
 	})
 
 	t.Run("tool timeout recovered by default", func(t *testing.T) {
-		tool := agent.Tool{
-			Name:    "slow",
-			Timeout: 10 * time.Millisecond,
-			OnInvoke: func(ctx context.Context, _ *agent.RunContext, _ string) (string, error) {
-				<-ctx.Done()
-				return "", ctx.Err()
-			},
-		}
-		model := &fakeModel{responses: []fakeModelResponse{
-			{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "slow", Arguments: "{}"}}},
-			{Output: []agent.Item{agent.AssistantMessage("moving on")}},
-		}}
-		ag := &agent.Agent{Name: "assistant", Model: model, Tools: []agent.Tool{tool}}
+		synctest.Test(t, func(t *testing.T) {
+			tool := agent.Tool{
+				Name:    "slow",
+				Timeout: 10 * time.Millisecond,
+				OnInvoke: func(ctx context.Context, _ *agent.RunContext, _ string) (string, error) {
+					<-ctx.Done()
+					return "", ctx.Err()
+				},
+			}
+			model := &fakeModel{responses: []fakeModelResponse{
+				{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "slow", Arguments: "{}"}}},
+				{Output: []agent.Item{agent.AssistantMessage("moving on")}},
+			}}
+			ag := &agent.Agent{Name: "assistant", Model: model, Tools: []agent.Tool{tool}}
 
-		result, err := agent.Run(t.Context(), ag, "Hi")
+			result, err := agent.Run(t.Context(), ag, "Hi")
 
-		require.NoError(t, err)
-		require.Equal(t, "moving on", result.FinalOutput)
-		require.Contains(t, model.requests[1].Input, agent.Item(agent.ToolOutput{
-			CallID: "call_1",
-			Name:   "slow",
-			Output: "Tool 'slow' timed out after 10ms.",
-		}))
+			require.NoError(t, err)
+			require.Equal(t, "moving on", result.FinalOutput)
+			require.Contains(t, model.requests[1].Input, agent.Item(agent.ToolOutput{
+				CallID: "call_1",
+				Name:   "slow",
+				Output: "Tool 'slow' timed out after 10ms.",
+			}))
+		})
 	})
 
 	t.Run("tool timeout propagated", func(t *testing.T) {
-		tool := agent.Tool{
-			Name:             "slow",
-			Timeout:          10 * time.Millisecond,
-			PropagateTimeout: true,
-			OnInvoke: func(ctx context.Context, _ *agent.RunContext, _ string) (string, error) {
-				<-ctx.Done()
-				return "", ctx.Err()
-			},
-		}
-		model := &fakeModel{responses: []fakeModelResponse{
-			{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "slow", Arguments: "{}"}}},
-		}}
-		ag := &agent.Agent{Name: "assistant", Model: model, Tools: []agent.Tool{tool}}
+		synctest.Test(t, func(t *testing.T) {
+			tool := agent.Tool{
+				Name:             "slow",
+				Timeout:          10 * time.Millisecond,
+				PropagateTimeout: true,
+				OnInvoke: func(ctx context.Context, _ *agent.RunContext, _ string) (string, error) {
+					<-ctx.Done()
+					return "", ctx.Err()
+				},
+			}
+			model := &fakeModel{responses: []fakeModelResponse{
+				{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "slow", Arguments: "{}"}}},
+			}}
+			ag := &agent.Agent{Name: "assistant", Model: model, Tools: []agent.Tool{tool}}
 
-		_, err := agent.Run(t.Context(), ag, "Hi")
+			_, err := agent.Run(t.Context(), ag, "Hi")
 
-		require.EqualError(t, err, "Tool 'slow' timed out after 10ms.")
-		var timeoutErr *agent.ToolTimeoutError
-		require.ErrorAs(t, err, &timeoutErr)
-		require.Equal(t, "slow", timeoutErr.ToolName)
+			require.EqualError(t, err, "Tool 'slow' timed out after 10ms.")
+			var timeoutErr *agent.ToolTimeoutError
+			require.ErrorAs(t, err, &timeoutErr)
+			require.Equal(t, "slow", timeoutErr.ToolName)
+		})
 	})
 
 	t.Run("tool choice reset after tool use", func(t *testing.T) {
