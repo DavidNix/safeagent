@@ -184,7 +184,7 @@ func runEvalCase(t *testing.T, client *llm.Client, modelName string, tc evalCase
 		}}
 	}
 
-	runner := &agent.Runner{MaxTurns: tc.MaxTurns}
+	runner := &agent.Runner{MaxTurns: tc.MaxTurns, CompactionThreshold: 0.85}
 	sess := runner.NewSession(ag)
 
 	ctx, cancel := context.WithTimeout(t.Context(), evalCaseTimeout)

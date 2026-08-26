@@ -11,10 +11,6 @@ import (
 	"github.com/DavidNix/safeagent/go/llm"
 )
 
-// DefaultCompactionThreshold is the fraction of the context window at which
-// proactive compaction triggers when Runner.CompactionThreshold is zero.
-const DefaultCompactionThreshold = 0.85
-
 const (
 	// compactionTailBudgetMin and compactionTailBudgetMax clamp the recent-tail
 	// token budget selected as 25% of the context window.
@@ -43,7 +39,7 @@ type CompactionSummary struct {
 func (CompactionSummary) isItem() {}
 
 // validateCompactionThreshold rejects explicit ratios that are not strictly
-// between zero and one. Zero selects the default threshold and is valid.
+// between zero and one. Zero disables compaction and is valid.
 func validateCompactionThreshold(threshold float64) error {
 	if threshold == 0 {
 		return nil
@@ -82,12 +78,9 @@ func resolveContextWindow(ctx context.Context, agent *Agent) (int, bool) {
 // success it returns the effective rewritten history and the CompactionSummary
 // item for the caller to record, having already added the summary call's usage.
 func (r *Runner) maybeCompact(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, instructions string, history []Item, settings ModelSettings) ([]Item, Item, bool, error) {
-	if r.DisableCompaction {
-		return history, nil, false, nil
-	}
 	threshold := r.CompactionThreshold
 	if threshold == 0 {
-		threshold = DefaultCompactionThreshold
+		return history, nil, false, nil
 	}
 	window, ok := resolveContextWindow(ctx, agent)
 	if !ok {

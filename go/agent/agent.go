@@ -58,7 +58,6 @@ func (a *Agent) AsTool(name, description string) Tool {
 			runner := &Runner{
 				Context:             rc.Context,
 				Tracer:              rc.tracer,
-				DisableCompaction:   rc.DisableCompaction,
 				CompactionThreshold: rc.CompactionThreshold,
 			}
 			result, err := runner.Run(ctx, a, args.Input)

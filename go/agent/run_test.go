@@ -766,12 +766,12 @@ func TestRunner_Run(t *testing.T) {
 	})
 
 	t.Run("compaction threshold boundary", func(t *testing.T) {
-		t.Run("below the default 0.85 boundary does not compact", func(t *testing.T) {
+		t.Run("below the configured 0.85 boundary does not compact", func(t *testing.T) {
 			model := &fakeModel{responses: []fakeModelResponse{
 				{Output: []agent.Item{agent.AssistantMessage("final")}},
 			}}
 			ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-			runner := &agent.Runner{MaxTurns: 1}
+			runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 			_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 				agent.UserMessage("u0"),
@@ -785,13 +785,13 @@ func TestRunner_Run(t *testing.T) {
 			require.Len(t, model.requests, 1)
 		})
 
-		t.Run("reaching the default 0.85 boundary compacts once", func(t *testing.T) {
+		t.Run("reaching the configured 0.85 boundary compacts once", func(t *testing.T) {
 			model := &fakeModel{responses: []fakeModelResponse{
 				{Output: []agent.Item{agent.AssistantMessage("summary")}},
 				{Output: []agent.Item{agent.AssistantMessage("final")}},
 			}}
 			ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-			runner := &agent.Runner{MaxTurns: 1}
+			runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 			_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 				agent.UserMessage("u0"),
@@ -815,12 +815,12 @@ func TestRunner_Run(t *testing.T) {
 			agent.UserMessage("u2"),
 		}
 
-		t.Run("default threshold skips the small conversation", func(t *testing.T) {
+		t.Run("configured 0.85 threshold skips the small conversation", func(t *testing.T) {
 			model := &fakeModel{responses: []fakeModelResponse{
 				{Output: []agent.Item{agent.AssistantMessage("final")}},
 			}}
 			ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 400}
-			runner := &agent.Runner{MaxTurns: 1}
+			runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 			_, err := runner.RunItems(t.Context(), ag, small)
 
@@ -868,7 +868,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -886,7 +886,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -901,7 +901,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{}
+		runner := &agent.Runner{CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -915,7 +915,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{}
+		runner := &agent.Runner{CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -924,13 +924,13 @@ func TestRunner_Run(t *testing.T) {
 		require.Len(t, model.requests, 1)
 	})
 
-	t.Run("disable compaction skips discovery and summary but performs the ordinary call", func(t *testing.T) {
+	t.Run("zero-value runner skips compaction discovery and summary but performs the ordinary call", func(t *testing.T) {
 		model := &windowModel{fakeModel: &fakeModel{}, window: 2000}
 		model.responses = []fakeModelResponse{
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{DisableCompaction: true}
+		runner := &agent.Runner{}
 
 		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -959,7 +959,7 @@ func TestRunner_Run(t *testing.T) {
 			ContextWindow: 3000,
 			Tools:         []agent.Tool{tool},
 		}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("u0"),
@@ -994,7 +994,7 @@ func TestRunner_Run(t *testing.T) {
 			ContextWindow: 3000,
 			Tools:         []agent.Tool{tool},
 		}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("u0"),
@@ -1028,7 +1028,7 @@ func TestRunner_Run(t *testing.T) {
 			ContextWindow: 1000,
 			ModelSettings: agent.ModelSettings{StructuredOutput: output},
 		}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("u0"),
@@ -1058,7 +1058,7 @@ func TestRunner_Run(t *testing.T) {
 			},
 		}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000, Tools: []agent.Tool{tool}}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -1078,7 +1078,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.CompactionSummary{Content: "prior summary facts"},
@@ -1117,7 +1117,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Stable system instruction", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -1136,7 +1136,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -1157,7 +1157,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("u0"),
@@ -1189,7 +1189,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("u0"),
@@ -1234,7 +1234,7 @@ func TestRunner_Run(t *testing.T) {
 			Model:         model,
 			ContextWindow: 2000,
 		}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("old user"),
@@ -1266,7 +1266,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage(strings.Repeat("a", 20000)),
@@ -1293,7 +1293,7 @@ func TestRunner_Run(t *testing.T) {
 			Model:         model,
 			ContextWindow: 2000,
 		}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("u0"),
@@ -1312,7 +1312,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage(strings.Repeat("x", 20000)),
@@ -1332,7 +1332,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("u0"),
@@ -1373,7 +1373,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("u0"),
@@ -1412,7 +1412,7 @@ func TestRunner_Run(t *testing.T) {
 			Model:         model,
 			ContextWindow: 2000,
 		}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.CompactionSummary{Content: "existing summary"},
@@ -1452,7 +1452,7 @@ func TestRunner_Run(t *testing.T) {
 			Model:         model,
 			ContextWindow: 2000,
 		}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
 			agent.CompactionSummary{Content: attacker},
@@ -1494,7 +1494,7 @@ func TestRunner_Run(t *testing.T) {
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
 		tracer := &errorRecordingTracer{}
-		runner := &agent.Runner{MaxTurns: 1, Tracer: tracer}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85, Tracer: tracer}
 
 		_, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -1518,7 +1518,7 @@ func TestRunner_Run(t *testing.T) {
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
 		tracer := &errorRecordingTracer{}
-		runner := &agent.Runner{MaxTurns: 1, Tracer: tracer}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85, Tracer: tracer}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1539,7 +1539,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}, Usage: agent.Usage{Requests: 1, InputTokens: 20, OutputTokens: 6, TotalTokens: 26}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, Tools: []agent.Tool{loopTool()}, ModelSettings: agent.ModelSettings{ReasoningTokenBudget: 256}}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1593,7 +1593,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		input := []agent.Item{
 			agent.UserMessage("u0"),
@@ -1617,14 +1617,14 @@ func TestRunner_Run(t *testing.T) {
 		require.Contains(t, summaryConversation(t, model.requests[1]), agent.Item(agent.AssistantMessage(strings.Repeat("x", 8200))))
 	})
 
-	t.Run("disable compaction returns first overflow without recovery", func(t *testing.T) {
+	t.Run("zero-value runner returns first overflow without recovery", func(t *testing.T) {
 		firstOverflow := newOverflowErr("first overflow")
 		model := &windowModel{fakeModel: &fakeModel{}, window: 2000}
 		model.responses = []fakeModelResponse{
 			{Err: firstOverflow},
 		}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1, DisableCompaction: true}
+		runner := &agent.Runner{MaxTurns: 1}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1639,7 +1639,7 @@ func TestRunner_Run(t *testing.T) {
 			{Err: firstOverflow},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		// Both turns fit the recent-tail budget, so no prefix can be removed.
 		_, err := runner.RunItems(t.Context(), ag, []agent.Item{
@@ -1660,7 +1660,7 @@ func TestRunner_Run(t *testing.T) {
 			{Err: laterOverflow},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1678,7 +1678,7 @@ func TestRunner_Run(t *testing.T) {
 			{Err: laterOverflow},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1694,7 +1694,7 @@ func TestRunner_Run(t *testing.T) {
 			{Err: errors.New("summary boom")},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1710,7 +1710,7 @@ func TestRunner_Run(t *testing.T) {
 			{Err: errors.New("retry boom")},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1729,7 +1729,7 @@ func TestRunner_Run(t *testing.T) {
 			{Err: secondOverflow}, // turn 2 normal call overflows again
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, Tools: []agent.Tool{loopTool()}}
-		runner := &agent.Runner{MaxTurns: 2}
+		runner := &agent.Runner{MaxTurns: 2, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1747,7 +1747,7 @@ func TestRunner_Run(t *testing.T) {
 			{Err: errors.Join(primaryOverflow, terminalErr)},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1766,7 +1766,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1783,7 +1783,7 @@ func TestRunner_Run(t *testing.T) {
 			{Err: errors.Join(newOverflowErr("summary overflow"), summaryTerminal)},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1801,7 +1801,7 @@ func TestRunner_Run(t *testing.T) {
 			{Err: errors.Join(newOverflowErr("retry overflow"), retryTerminal)},
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1817,7 +1817,7 @@ func TestRunner_Run(t *testing.T) {
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
 		tracer := &recordingTracer{}
-		runner := &agent.Runner{MaxTurns: 1, Tracer: tracer}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85, Tracer: tracer}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1840,7 +1840,7 @@ func TestRunner_Run(t *testing.T) {
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
 		tracer := &recordingTracer{}
-		runner := &agent.Runner{MaxTurns: 1, Tracer: tracer}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85, Tracer: tracer}
 
 		_, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1863,7 +1863,7 @@ func TestRunner_Run(t *testing.T) {
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
 		tracer := &recordingTracer{}
-		runner := &agent.Runner{MaxTurns: 1, Tracer: tracer}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85, Tracer: tracer}
 
 		result, err := runner.RunItems(t.Context(), ag, reactiveInput())
 
@@ -1887,7 +1887,7 @@ func TestRunner_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("final")}},            // retry succeeds
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		runner := &agent.Runner{MaxTurns: 1}
+		runner := &agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}
 
 		result, err := runner.RunItems(t.Context(), ag, compactibleInput())
 
@@ -1916,7 +1916,7 @@ func TestRunner_Run(t *testing.T) {
 		// counters reflect completion requests only.
 		ag := &agent.Agent{Name: "assistant", Model: breaker, ContextWindow: 100_000}
 
-		result, err := (&agent.Runner{}).Run(t.Context(), ag, "hello")
+		result, err := (&agent.Runner{CompactionThreshold: 0.85}).Run(t.Context(), ag, "hello")
 
 		require.NoError(t, err)
 		require.Equal(t, "fallback ok", result.FinalOutput)
@@ -1938,7 +1938,7 @@ func TestRunner_Run(t *testing.T) {
 		// counters reflect completion requests only.
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: breaker, ContextWindow: 100_000}
 
-		_, err := (&agent.Runner{}).RunItems(t.Context(), ag, reactiveInput())
+		_, err := (&agent.Runner{CompactionThreshold: 0.85}).RunItems(t.Context(), ag, reactiveInput())
 
 		var overflow *llm.ContextOverflowError
 		require.ErrorAs(t, err, &overflow)
@@ -2082,7 +2082,7 @@ func TestAgent_AsTool(t *testing.T) {
 		require.True(t, ok)
 		require.Contains(t, output.Output, `parse input for agent tool "Summarizer"`)
 	})
-	t.Run("child inherits disabled compaction and skips context discovery", func(t *testing.T) {
+	t.Run("child inherits zero compaction threshold and skips context discovery", func(t *testing.T) {
 		innerModel := &windowModel{fakeModel: &fakeModel{}, window: 2000}
 		innerModel.responses = []fakeModelResponse{
 			{Output: []agent.Item{agent.AssistantMessage("child reply")}},
@@ -2095,12 +2095,12 @@ func TestAgent_AsTool(t *testing.T) {
 		}}
 		outer := &agent.Agent{Name: "Parent", Model: outerModel, Tools: []agent.Tool{inner.AsTool("", "Run child")}}
 
-		result, err := (&agent.Runner{DisableCompaction: true}).Run(t.Context(), outer, "trigger")
+		result, err := (&agent.Runner{}).Run(t.Context(), outer, "trigger")
 
 		require.NoError(t, err)
 		require.Equal(t, "done", result.FinalOutput)
-		// The parent's DisableCompaction propagated to the child, which
-		// therefore never attempted context-window discovery.
+		// The parent's zero threshold propagated to the child, which therefore
+		// never attempted context-window discovery.
 		require.Equal(t, 0, innerModel.calls)
 	})
 
@@ -2117,7 +2117,7 @@ func TestAgent_AsTool(t *testing.T) {
 		}}
 		outer := &agent.Agent{Name: "Parent", Model: outerModel, Tools: []agent.Tool{inner.AsTool("", "Run child")}}
 
-		result, err := (&agent.Runner{}).Run(t.Context(), outer, "trigger")
+		result, err := (&agent.Runner{CompactionThreshold: 0.85}).Run(t.Context(), outer, "trigger")
 
 		require.NoError(t, err)
 		require.Equal(t, "done", result.FinalOutput)
@@ -2615,7 +2615,7 @@ func TestSlogTracer(t *testing.T) {
 		ag := &agent.Agent{Name: "assistant", Instructions: "instruction-secret", Model: model}
 		tracer := agent.NewSlogTracer(logger)
 
-		_, err := (&agent.Runner{MaxTurns: 1, Tracer: tracer}).RunItems(t.Context(), ag, []agent.Item{
+		_, err := (&agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85, Tracer: tracer}).RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("user-secret"),
 			agent.AssistantMessage("history-secret"),
 			agent.UserMessage("u1"),
@@ -2642,7 +2642,7 @@ func TestSlogTracer(t *testing.T) {
 		tracer := agent.NewSlogTracer(logger)
 		tracer.IncludeSensitiveData = true
 
-		_, err := (&agent.Runner{MaxTurns: 1, Tracer: tracer}).RunItems(t.Context(), ag, []agent.Item{
+		_, err := (&agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85, Tracer: tracer}).RunItems(t.Context(), ag, []agent.Item{
 			agent.UserMessage("user-secret"),
 			agent.AssistantMessage("history-secret"),
 			agent.UserMessage("u1"),

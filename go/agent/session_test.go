@@ -76,7 +76,7 @@ func TestSession_Run(t *testing.T) {
 			{Output: []agent.Item{agent.AssistantMessage("fifth final")}},             // run 5 normal
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
+		sess := (&agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}).NewSession(ag)
 
 		// Runs 1-3 are small turns with no removable prefix.
 		for _, msg := range []string{"first", "second", "third"} {
@@ -114,7 +114,7 @@ func TestSession_Run(t *testing.T) {
 			// run 2 normal call returns an error (no scripted response)
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model, ContextWindow: 2000}
-		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
+		sess := (&agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}).NewSession(ag)
 
 		_, err := sess.Run(t.Context(), "first")
 		require.NoError(t, err)
@@ -326,7 +326,7 @@ func TestSession_Run(t *testing.T) {
 			{Err: overflowErr()}, // run 3 retry overflows
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
+		sess := (&agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}).NewSession(ag)
 
 		_, err := sess.Run(t.Context(), "first")
 		require.NoError(t, err)
@@ -359,7 +359,7 @@ func TestSession_Run(t *testing.T) {
 			{Err: overflowErr()}, // run 3 summary overflows
 		}}
 		ag := &agent.Agent{Name: "assistant", Instructions: "Be helpful", Model: model}
-		sess := (&agent.Runner{MaxTurns: 1}).NewSession(ag)
+		sess := (&agent.Runner{MaxTurns: 1, CompactionThreshold: 0.85}).NewSession(ag)
 
 		_, err := sess.Run(t.Context(), "first")
 		require.NoError(t, err)

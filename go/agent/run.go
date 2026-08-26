@@ -21,13 +21,10 @@ type Runner struct {
 	// MaxTurns but still count toward Usage, latency, and provider cost.
 	MaxTurns int
 	// CompactionThreshold is the fraction of the context window at which
-	// proactive compaction triggers before a normal model call. Zero selects
-	// DefaultCompactionThreshold; explicit values must be greater than zero and
-	// less than one.
+	// proactive compaction triggers before a normal model call. Zero disables
+	// proactive compaction and reactive overflow recovery. Enabled values must
+	// be greater than zero and less than one.
 	CompactionThreshold float64
-	// DisableCompaction disables proactive compaction and reactive overflow
-	// recovery for this run.
-	DisableCompaction bool
 	// Context is an arbitrary value passed to tools and guardrails via
 	// RunContext.
 	Context any
@@ -78,7 +75,6 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 	rc := &RunContext{
 		Context:             r.Context,
 		tracer:              tracer,
-		DisableCompaction:   r.DisableCompaction,
 		CompactionThreshold: r.CompactionThreshold,
 	}
 	history := make([]Item, len(input))
@@ -167,7 +163,7 @@ func (r *Runner) completeTurn(ctx context.Context, rc *RunContext, tracer Tracer
 	var reactiveSummary Item
 	if err != nil {
 		tracer.ModelCallEnded(ctx, agent, req, resp, err)
-		if r.DisableCompaction || *recovered {
+		if r.CompactionThreshold == 0 || *recovered {
 			return nil, Usage{}, nil, history, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
 		}
 		overflow := terminalOverflow(err)

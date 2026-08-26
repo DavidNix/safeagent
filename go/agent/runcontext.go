@@ -11,11 +11,9 @@ type RunContext struct {
 
 	tracer Tracer
 
-	// DisableCompaction disables proactive and reactive compaction for this
-	// run, inherited by nested agent tools started via Agent.AsTool.
-	DisableCompaction bool
 	// CompactionThreshold is the proactive compaction threshold for this run,
-	// inherited by nested agent tools. Zero selects DefaultCompactionThreshold.
+	// inherited by nested agent tools. Zero disables proactive and reactive
+	// compaction.
 	CompactionThreshold float64
 
 	mu    sync.Mutex

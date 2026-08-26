@@ -98,9 +98,9 @@ you need across processes yourself.
 
 ## Context window and compaction
 
-Automatic compaction keeps long tool-driven runs bounded by summarizing an old
-prefix of the conversation instead of letting it grow until a provider rejects
-it.
+Optional automatic compaction keeps long tool-driven runs bounded by
+summarizing an old prefix of the conversation instead of letting it grow until
+a provider rejects it.
 
 ### Context window resolution
 
@@ -113,12 +113,12 @@ tail budget.
 
 ### Proactive compaction
 
-Proactive compaction is enabled by default and runs before a normal model call
-once the estimated full request — system instructions, effective history, tool
-definitions and schemas, and settings — reaches the compaction threshold. Set
-`Runner.CompactionThreshold` to change the fraction of the window that
-triggers it; the zero value selects the default of 0.85, and an explicit value
-must be strictly between 0 and 1.
+Compaction is disabled by default. Set `Runner.CompactionThreshold` to a
+fraction strictly between 0 and 1 to enable both proactive compaction and
+reactive recovery. For example, `0.8` enables compaction once the estimated
+full request — system instructions, effective history, tool definitions and
+schemas, and settings — reaches 80% of the context window. The zero value
+keeps both modes disabled.
 
 When triggered, the runner summarizes the removable prefix with the active
 model and **no tools**. The current user turn is always retained; the prior
@@ -143,12 +143,12 @@ chronological order, including each `CompactionSummary`.
 
 ### Reactive recovery
 
-If a normal call fails because the provider rejected the request as exceeding
-the model's context window, the runner recovers instead of returning the
-error. Provider circuit-breaker fallbacks are exhausted first; only then does
-the runner attempt at most one compaction and one retry for the entire run.
-`Runner.DisableCompaction` disables both proactive compaction and reactive
-recovery.
+When `Runner.CompactionThreshold` is nonzero and a normal call fails because
+the provider rejected the request as exceeding the model's context window,
+the runner recovers instead of returning the error. Provider circuit-breaker
+fallbacks are exhausted first; only then does the runner attempt at most one
+compaction and one retry for the entire run. With the zero-value threshold,
+the original overflow is returned without summarizing or retrying.
 
 Reactive recovery behaves like proactive compaction: with no removable prefix
 the original overflow is returned, and a summary or retry that itself
