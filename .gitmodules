@@ -10,12 +10,12 @@
 [submodule "hermes-agent"]
 	path = hermes-agent
 	url = https://github.com/nousresearch/hermes-agent
-[submodule "zeroclaw"]
-	path = zeroclaw
-	url = https://github.com/zeroclaw-labs/zeroclaw
 [submodule "opencode"]
 	path = opencode
 	url = https://github.com/anomalyco/opencode
 [submodule "openai-agents-js"]
 	path = openai-agents-js
 	url = https://github.com/openai/openai-agents-js
+[submodule "gents"]
+	path = gents
+	url = https://github.com/source-inc/gents
