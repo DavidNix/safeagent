@@ -18,7 +18,6 @@ test: ## Run all tests
 	go test -mod=readonly -race -cover -short -timeout=60s ./...
 
 .PHONY: eval
-eval: ## Run the opt-in live compaction eval (needs SAFEAGENT_RUN_EVALS=1 and OPENROUTER_API_KEY)
+eval: ## Run the opt-in live compaction eval against the local model
 	@test "$${SAFEAGENT_RUN_EVALS:-}" = "1" || { echo "error: SAFEAGENT_RUN_EVALS must be set to exactly 1 to run the live eval"; exit 1; }
-	@test -n "$${OPENROUTER_API_KEY:-}" || { echo "error: OPENROUTER_API_KEY must be set and non-empty to run the live eval"; exit 1; }
 	go test -mod=readonly -race -count=1 -run '^TestSession_RunEval$$' -v -timeout=45m ./agent

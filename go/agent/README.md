@@ -570,15 +570,16 @@ gated so the normal test suite stays offline: ordinary `make test` runs with
 Run it from the repository root:
 
 ```bash
-SAFEAGENT_RUN_EVALS=1 OPENROUTER_API_KEY="$OPENROUTER_API_KEY" make -C go eval
+SAFEAGENT_RUN_EVALS=1 make -C go eval
 ```
 
-The `eval` target fails fast with a clear message unless `SAFEAGENT_RUN_EVALS`
-is exactly `1` and `OPENROUTER_API_KEY` is non-empty; it never prints the
-credential. Set `SAFEAGENT_EVAL_MODEL` to override the default OpenRouter
-model (`qwen/qwen3.6-35b-a3b`). The target runs only `TestSession_RunEval` for
-`./agent` — never the full suite — with a generous 45-minute timeout for seven
-sequential live cases.
+The `eval` target fails fast unless `SAFEAGENT_RUN_EVALS` is exactly `1`. It
+uses the local OpenAI-compatible endpoint `http://ai1-inference:8000/v1` and
+discovers the first served model from `/models`; no API key is required. Set
+`SAFEAGENT_EVAL_BASE_URL` to override the local endpoint or
+`SAFEAGENT_EVAL_MODEL` to select a specific model ID and skip discovery. The
+target runs only `TestSession_RunEval` for `./agent` — never the full suite —
+with a generous 45-minute timeout for seven sequential live cases.
 
 The eval fixtures cover goal continuity, changed requirements, exact paths and
 errors, pending work, noisy tool output, tool-pair integrity, and repeated

@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,19 +18,17 @@ import (
 )
 
 const (
-	evalSchemaVersion = 2
-	evalRunEvalsEnv   = "SAFEAGENT_RUN_EVALS"
-	evalAPIKeyEnv     = "OPENROUTER_API_KEY"
-	evalModelEnv      = "SAFEAGENT_EVAL_MODEL"
-	evalDefaultModel  = "qwen/qwen3.6-35b-a3b"
-	evalBeginMarker   = "SAFEAGENT_EVAL_BEGIN"
-	evalEndMarker     = "SAFEAGENT_EVAL_END"
-	evalCaseTimeout   = 5 * time.Minute
-	// evalMaxTokens caps each model completion so live setup/summary responses
-	// finish without the provider truncating at "length". 512 was too small for
-	// the exact_paths_errors setup under the live model; 1024 is the stable
-	// harness budget.
-	evalMaxTokens = 1024
+	evalSchemaVersion  = 2
+	evalRunEvalsEnv    = "SAFEAGENT_RUN_EVALS"
+	evalBaseURLEnv     = "SAFEAGENT_EVAL_BASE_URL"
+	evalModelEnv       = "SAFEAGENT_EVAL_MODEL"
+	evalDefaultBaseURL = "http://ai1-inference:8000/v1"
+	evalBeginMarker    = "SAFEAGENT_EVAL_BEGIN"
+	evalEndMarker      = "SAFEAGENT_EVAL_END"
+	evalCaseTimeout    = 5 * time.Minute
+	// evalMaxTokens accommodates local models that emit substantial reasoning
+	// before their visible response.
+	evalMaxTokens = 4096
 )
 
 // evalFixtures is the parsed form of testdata/eval_cases.json.
@@ -86,6 +85,24 @@ type evalArtifact struct {
 func TestSession_RunEval(t *testing.T) {
 	t.Parallel()
 
+	t.Run("local endpoint configuration", func(t *testing.T) {
+		require.Equal(t, evalDefaultBaseURL, resolveEvalBaseURL(""))
+		require.Equal(t, "http://local-model:9000/v1", resolveEvalBaseURL(" http://local-model:9000/v1/ "))
+	})
+
+	t.Run("local model selection", func(t *testing.T) {
+		model, err := selectEvalModel("", &llm.ModelsResponse{Data: []llm.ModelInfo{{ID: "local-model"}}})
+		require.NoError(t, err)
+		require.Equal(t, "local-model", model)
+
+		model, err = selectEvalModel("override-model", nil)
+		require.NoError(t, err)
+		require.Equal(t, "override-model", model)
+
+		_, err = selectEvalModel("", &llm.ModelsResponse{})
+		require.EqualError(t, err, "local models response returned no models")
+	})
+
 	// Load and validate the fixture manifest offline so ordinary credential-free
 	// `make test` still catches malformed or deleted fixtures.
 	fixtures := loadEvalFixtures(t)
@@ -97,20 +114,20 @@ func TestSession_RunEval(t *testing.T) {
 	if os.Getenv(evalRunEvalsEnv) != "1" {
 		t.Skip("skipping live eval; set SAFEAGENT_RUN_EVALS=1 to run")
 	}
-	apiKey := os.Getenv(evalAPIKeyEnv)
-	require.NotEmpty(t, apiKey, "%s must be set when running live evals", evalAPIKeyEnv)
-
-	modelName := os.Getenv(evalModelEnv)
-	if modelName == "" {
-		modelName = evalDefaultModel
+	baseURL := resolveEvalBaseURL(os.Getenv(evalBaseURLEnv))
+	configuredModel := os.Getenv(evalModelEnv)
+	var models *llm.ModelsResponse
+	if strings.TrimSpace(configuredModel) == "" {
+		modelsClient := llm.NewClient("local", llm.WithBaseURL(baseURL), llm.WithAPIKey("local"))
+		var err error
+		models, err = modelsClient.Models(t.Context())
+		require.NoError(t, err)
 	}
+	modelName, err := selectEvalModel(configuredModel, models)
+	require.NoError(t, err)
 	client := llm.NewClient(modelName,
-		llm.WithAPIKey(apiKey),
-		llm.WithHeaders(map[string]string{
-			"HTTP-Referer": "https://github.com/DavidNix/safeagent",
-			"X-Title":      "SafeAgent Eval",
-		}),
-		llm.WithReasoningDialect(llm.ReasoningOpenRouter),
+		llm.WithBaseURL(baseURL),
+		llm.WithAPIKey("local"),
 	)
 
 	// Cases run sequentially inside the parallel top-level test for
@@ -126,6 +143,24 @@ func TestSession_RunEval(t *testing.T) {
 			fmt.Println(evalEndMarker)
 		})
 	}
+}
+
+func resolveEvalBaseURL(configured string) string {
+	return strings.TrimSuffix(cmp.Or(strings.TrimSpace(configured), evalDefaultBaseURL), "/")
+}
+
+func selectEvalModel(configured string, models *llm.ModelsResponse) (string, error) {
+	if model := strings.TrimSpace(configured); model != "" {
+		return model, nil
+	}
+	if models == nil || len(models.Data) == 0 {
+		return "", fmt.Errorf("local models response returned no models")
+	}
+	model := strings.TrimSpace(models.Data[0].ID)
+	if model == "" {
+		return "", fmt.Errorf("first local model ID is empty")
+	}
+	return model, nil
 }
 
 // seqTool returns one configured output per invocation in order. Callback
