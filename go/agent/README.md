@@ -578,8 +578,9 @@ uses the local OpenAI-compatible endpoint `http://ai1-inference:8000/v1` and
 discovers the first served model from `/models`; no API key is required. Set
 `SAFEAGENT_EVAL_BASE_URL` to override the local endpoint or
 `SAFEAGENT_EVAL_MODEL` to select a specific model ID and skip discovery. The
-target runs only `TestSession_RunEval` for `./agent` — never the full suite —
-with a generous 45-minute timeout for seven sequential live cases.
+eval requests use SGLang's `low` reasoning effort. The target runs only
+`TestSession_RunEval` for `./agent` — never the full suite — with a generous
+45-minute timeout for seven sequential live cases.
 
 The eval fixtures cover goal continuity, changed requirements, exact paths and
 errors, pending work, noisy tool output, tool-pair integrity, and repeated

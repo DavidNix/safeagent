@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,14 +20,15 @@ import (
 )
 
 const (
-	evalSchemaVersion  = 2
-	evalRunEvalsEnv    = "SAFEAGENT_RUN_EVALS"
-	evalBaseURLEnv     = "SAFEAGENT_EVAL_BASE_URL"
-	evalModelEnv       = "SAFEAGENT_EVAL_MODEL"
-	evalDefaultBaseURL = "http://ai1-inference:8000/v1"
-	evalBeginMarker    = "SAFEAGENT_EVAL_BEGIN"
-	evalEndMarker      = "SAFEAGENT_EVAL_END"
-	evalCaseTimeout    = 5 * time.Minute
+	evalSchemaVersion   = 2
+	evalRunEvalsEnv     = "SAFEAGENT_RUN_EVALS"
+	evalBaseURLEnv      = "SAFEAGENT_EVAL_BASE_URL"
+	evalModelEnv        = "SAFEAGENT_EVAL_MODEL"
+	evalDefaultBaseURL  = "http://ai1-inference:8000/v1"
+	evalBeginMarker     = "SAFEAGENT_EVAL_BEGIN"
+	evalEndMarker       = "SAFEAGENT_EVAL_END"
+	evalCaseTimeout     = 5 * time.Minute
+	evalReasoningEffort = "low"
 	// evalMaxTokens accommodates local models that emit substantial reasoning
 	// before their visible response.
 	evalMaxTokens = 4096
@@ -83,8 +86,6 @@ type evalArtifact struct {
 }
 
 func TestSession_RunEval(t *testing.T) {
-	t.Parallel()
-
 	t.Run("local endpoint configuration", func(t *testing.T) {
 		require.Equal(t, evalDefaultBaseURL, resolveEvalBaseURL(""))
 		require.Equal(t, "http://local-model:9000/v1", resolveEvalBaseURL(" http://local-model:9000/v1/ "))
@@ -101,6 +102,31 @@ func TestSession_RunEval(t *testing.T) {
 
 		_, err = selectEvalModel("", &llm.ModelsResponse{})
 		require.EqualError(t, err, "local models response returned no models")
+	})
+
+	t.Run("local reasoning configuration", func(t *testing.T) {
+		type capturedRequest struct {
+			body map[string]any
+			err  error
+		}
+		captured := make(chan capturedRequest, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			err := json.NewDecoder(r.Body).Decode(&body)
+			captured <- capturedRequest{body: body, err: err}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(testChatCompletionJSON("ok")))
+		}))
+		t.Cleanup(server.Close)
+
+		client := newEvalClient("local-model", server.URL)
+		_, err := client.Complete(t.Context(), llm.ChatRequest{
+			Messages: []llm.ChatMessage{{Role: "user", Content: "hello"}},
+		})
+		require.NoError(t, err)
+		request := <-captured
+		require.NoError(t, request.err)
+		require.Equal(t, evalReasoningEffort, request.body["reasoning_effort"])
 	})
 
 	// Load and validate the fixture manifest offline so ordinary credential-free
@@ -125,13 +151,9 @@ func TestSession_RunEval(t *testing.T) {
 	}
 	modelName, err := selectEvalModel(configuredModel, models)
 	require.NoError(t, err)
-	client := llm.NewClient(modelName,
-		llm.WithBaseURL(baseURL),
-		llm.WithAPIKey("local"),
-	)
+	client := newEvalClient(modelName, baseURL)
 
-	// Cases run sequentially inside the parallel top-level test for
-	// deterministic marker ordering in stdout.
+	// Cases run sequentially for deterministic marker ordering in stdout.
 	for _, tc := range fixtures.Cases {
 		t.Run(tc.Name, func(t *testing.T) {
 			artifact := runEvalCase(t, client, modelName, tc)
@@ -161,6 +183,15 @@ func selectEvalModel(configured string, models *llm.ModelsResponse) (string, err
 		return "", fmt.Errorf("first local model ID is empty")
 	}
 	return model, nil
+}
+
+func newEvalClient(model, baseURL string) *llm.Client {
+	return llm.NewClient(model,
+		llm.WithBaseURL(baseURL),
+		llm.WithAPIKey("local"),
+		llm.WithReasoningDialect(llm.ReasoningSGLang),
+		llm.WithReasoningEffort(evalReasoningEffort),
+	)
 }
 
 // seqTool returns one configured output per invocation in order. Callback
