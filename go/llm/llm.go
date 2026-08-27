@@ -11,8 +11,10 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -48,6 +50,8 @@ type Client struct {
 	maxRespBody     int64
 	requestTimeout  time.Duration
 	retry           *retryConfig
+	contextWindowMu sync.Mutex
+	contextWindow   int
 }
 
 // ReasoningDialect selects the provider-specific wire format used to enable,
@@ -311,6 +315,10 @@ type ModelInfo struct {
 	Object  string `json:"object,omitempty"`
 	Created int64  `json:"created,omitempty"`
 	OwnedBy string `json:"owned_by,omitempty"`
+	// ContextLength is the OpenRouter context window in tokens.
+	ContextLength int `json:"context_length,omitempty"`
+	// MaxModelLen is the vLLM context window in tokens.
+	MaxModelLen int `json:"max_model_len,omitempty"`
 }
 
 // ModelsResponse is the OpenAI-compatible Models API response.
@@ -333,6 +341,22 @@ func (e *StatusError) Error() string {
 		return fmt.Sprintf("%s returned status %d", operation, e.StatusCode)
 	}
 	return fmt.Sprintf("%s returned status %d: %s", operation, e.StatusCode, body)
+}
+
+// ContextOverflowError reports that the provider rejected the request because
+// the input exceeded the model's context window. It wraps the underlying
+// provider error so callers can still inspect the original status.
+type ContextOverflowError struct {
+	// Err is the wrapped provider error, typically a *StatusError.
+	Err error
+}
+
+func (e *ContextOverflowError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *ContextOverflowError) Unwrap() error {
+	return e.Err
 }
 
 // ResponseTooLargeError reports a response body that exceeded the configured
@@ -409,6 +433,116 @@ func (c *Client) Models(ctx context.Context) (*ModelsResponse, error) {
 		defer cancel()
 		return c.models(attemptCtx)
 	})
+}
+
+// ContextWindow returns the configured model's maximum context window in
+// tokens, discovered through the Models API. Successful positive results are
+// cached; transient discovery failures are not, so a later call can succeed.
+// Concurrent discoveries converge on a single published value.
+func (c *Client) ContextWindow(ctx context.Context) (int, error) {
+	c.contextWindowMu.Lock()
+	cached := c.contextWindow
+	c.contextWindowMu.Unlock()
+	if cached > 0 {
+		return cached, nil
+	}
+
+	models, err := c.Models(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("discover context window: %w", err)
+	}
+	for _, info := range models.Data {
+		if info.ID != c.model {
+			continue
+		}
+		window := positiveContextWindow(info)
+		if window <= 0 {
+			return 0, fmt.Errorf("model %q has no context window metadata", c.model)
+		}
+		c.contextWindowMu.Lock()
+		if c.contextWindow > 0 {
+			window = c.contextWindow
+		} else {
+			c.contextWindow = window
+		}
+		c.contextWindowMu.Unlock()
+		return window, nil
+	}
+	return 0, fmt.Errorf("model %q not found in models response", c.model)
+}
+
+func positiveContextWindow(info ModelInfo) int {
+	if info.ContextLength > 0 {
+		return info.ContextLength
+	}
+	return info.MaxModelLen
+}
+
+var (
+	// inputLengthPattern matches vLLM's "Input length N exceeds context length M"
+	// overflow structure, including the canonical "Input length N exceeds the
+	// maximum context length of M" form. It requires the context-length wording
+	// and both numeric values so unrelated messages such as upload limits stay
+	// unclassified.
+	inputLengthPattern = regexp.MustCompile(`(?i)input length \d+ exceeds .*context length (?:of )?\d+`)
+	// maxContextPattern matches vLLM's complete canonical overflow messages that
+	// state a numeric maximum context length and a numeric requested or observed
+	// token count.
+	maxContextPattern = regexp.MustCompile(`(?is)maximum context length is \d+ tokens?.+(?:you requested|your messages resulted in) \d+ tokens?`)
+	// maxModelLenPattern matches vLLM's max-model overflow structure that names a
+	// numeric prompt length and a numeric maximum model length, either as
+	// max_model_len or as "maximum model length". It requires both numeric
+	// values and the exact max-model wording so unrelated prompt/upload limits
+	// and messages omitting a count stay unclassified.
+	maxModelLenPattern = regexp.MustCompile(`(?i)(?:engine )?prompt length \d+ exceeds (?:the )?(?:max_model_len|maximum model length) \d+`)
+)
+
+// overflowMessage reports whether a vLLM message matches a strict overflow
+// structure. Patterns are deliberately narrow and require both a numeric
+// maximum and a numeric requested or observed count.
+func overflowMessage(message string) bool {
+	return inputLengthPattern.MatchString(message) || maxContextPattern.MatchString(message) || maxModelLenPattern.MatchString(message)
+}
+
+// classifyOverflow wraps a 400 StatusError as a ContextOverflowError when the
+// provider indicates the input exceeded the model's context window. Structured
+// OpenRouter metadata is authoritative when present; otherwise the legacy error
+// code and, for JSON bodies, error.message are considered in order. Raw-body
+// matching applies only to non-JSON responses so overflow-like text echoed in
+// auxiliary JSON fields is ignored.
+func classifyOverflow(statusErr *StatusError) error {
+	if statusErr.StatusCode != http.StatusBadRequest {
+		return statusErr
+	}
+	body := statusErr.Body
+	var payload struct {
+		Error struct {
+			Code     json.RawMessage `json:"code"`
+			Metadata struct {
+				ErrorType *string `json:"error_type"`
+			} `json:"metadata"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &payload); err == nil {
+		if payload.Error.Metadata.ErrorType != nil {
+			if *payload.Error.Metadata.ErrorType == "context_length_exceeded" {
+				return &ContextOverflowError{Err: statusErr}
+			}
+			return statusErr
+		}
+		if string(payload.Error.Code) == `"context_length_exceeded"` {
+			return &ContextOverflowError{Err: statusErr}
+		}
+		if overflowMessage(payload.Error.Message) {
+			return &ContextOverflowError{Err: statusErr}
+		}
+		return statusErr
+	}
+	if overflowMessage(body) {
+		return &ContextOverflowError{Err: statusErr}
+	}
+	return statusErr
 }
 
 func (c *Client) models(ctx context.Context) (*ModelsResponse, error) {
@@ -502,10 +636,10 @@ func (c *Client) roundTrip(ctx context.Context, body []byte) (*ChatResponse, err
 		if err != nil && !errors.As(err, &tooLarge) {
 			return nil, transient(fmt.Errorf("read chat completions response: %w", err))
 		}
-		return nil, &StatusError{
+		return nil, classifyOverflow(&StatusError{
 			StatusCode: resp.StatusCode,
 			Body:       string(respBody),
-		}
+		})
 	}
 	if err != nil {
 		wrapped := fmt.Errorf("read chat completions response: %w", err)

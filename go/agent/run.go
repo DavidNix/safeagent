@@ -15,8 +15,16 @@ const DefaultMaxTurns = 10
 
 // Runner executes agent runs.
 type Runner struct {
-	// MaxTurns caps model invocations per run. Zero means DefaultMaxTurns.
+	// MaxTurns caps the normal turn-loop iterations per run, not every model
+	// invocation. Zero means DefaultMaxTurns. Proactive summary calls and the
+	// bounded reactive summary/retry are auxiliary model invocations outside
+	// MaxTurns but still count toward Usage, latency, and provider cost.
 	MaxTurns int
+	// CompactionThreshold is the fraction of the context window at which
+	// proactive compaction triggers before a normal model call. Zero disables
+	// proactive compaction and reactive overflow recovery. Enabled values must
+	// be greater than zero and less than one.
+	CompactionThreshold float64
 	// Context is an arbitrary value passed to tools and guardrails via
 	// RunContext.
 	Context any
@@ -52,7 +60,7 @@ func (r *Runner) RunItems(ctx context.Context, agent *Agent, input []Item) (*Run
 	}
 	tracer.RunStarted(ctx, agent, input)
 	result, err := r.runItems(ctx, tracer, agent, input)
-	tracer.RunEnded(ctx, result, err)
+	tracer.RunEnded(ctx, agent, result, err)
 	return result, err
 }
 
@@ -61,68 +69,77 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 	if maxTurns <= 0 {
 		maxTurns = DefaultMaxTurns
 	}
-	rc := &RunContext{Context: r.Context, tracer: tracer}
+	if err := validateCompactionThreshold(r.CompactionThreshold); err != nil {
+		return nil, err
+	}
+	rc := &RunContext{
+		Context:             r.Context,
+		tracer:              tracer,
+		CompactionThreshold: r.CompactionThreshold,
+	}
 	history := make([]Item, len(input))
 	copy(history, input)
-	result := &RunResult{LastAgent: agent}
-	current := agent
-	usedTools := make(map[*Agent]bool)
+	result := &RunResult{}
+	usedTools := false
+	// recovered bounds reactive overflow recovery to once per run rather than
+	// once per turn.
+	recovered := false
 
-	inputResults, err := runInputGuardrails(ctx, rc, current, input)
+	inputResults, err := runInputGuardrails(ctx, rc, agent, input)
 	result.InputGuardrailResults = inputResults
 	if err != nil {
 		return nil, err
 	}
 
 	for turn := 1; turn <= maxTurns; turn++ {
-		tracer.TurnStarted(ctx, current, turn)
-		if err := current.validate(); err != nil {
+		tracer.TurnStarted(ctx, agent, turn)
+		if err := agent.validate(); err != nil {
 			return nil, err
 		}
-		instructions, err := current.resolveInstructions(ctx, rc)
+		instructions, err := agent.resolveInstructions(ctx, rc)
 		if err != nil {
 			return nil, err
 		}
-		settings := current.ModelSettings
-		if !current.DisableToolChoiceReset && usedTools[current] && settings.ToolChoice != "none" {
+		settings := agent.ModelSettings
+		if !agent.DisableToolChoiceReset && usedTools && settings.ToolChoice != "none" {
 			settings.ToolChoice = ""
 		}
-		req := buildChatRequest(instructions, history, settings, current.toolDefinitions(), current.handoffDefinitions())
-		resp, err := current.Model.Complete(ctx, req)
+		newHistory, summaryItem, compacted, err := r.maybeCompact(ctx, rc, tracer, agent, instructions, history, settings)
 		if err != nil {
-			tracer.ModelCallEnded(ctx, current, req, resp, err)
-			return nil, fmt.Errorf("model response for agent %q: %w", current.Name, err)
+			return nil, err
 		}
-		output, usage, err := parseChatResponse(resp)
-		tracer.ModelCallEnded(ctx, current, req, resp, err)
+		if compacted {
+			history = newHistory
+			result.NewItems = append(result.NewItems, summaryItem)
+		}
+		output, usage, reactiveSummary, newHistory, err := r.completeTurn(ctx, rc, tracer, agent, instructions, history, settings, &recovered)
 		if err != nil {
-			return nil, fmt.Errorf("model response for agent %q: %w", current.Name, err)
+			return nil, err
 		}
+		history = newHistory
 		rc.AddUsage(usage)
+		if reactiveSummary != nil {
+			result.NewItems = append(result.NewItems, reactiveSummary)
+		}
 		history = append(history, output...)
 		result.NewItems = append(result.NewItems, output...)
 
-		next, outputs, err := processTurn(ctx, rc, tracer, current, output)
+		outputs, err := processTurn(ctx, rc, tracer, agent, output)
 		if err != nil {
 			return nil, err
 		}
 		if len(outputs) > 0 {
-			usedTools[current] = true
+			usedTools = true
 		}
 		history = append(history, outputs...)
 		result.NewItems = append(result.NewItems, outputs...)
-		if next != nil {
-			current = next
-			result.LastAgent = current
-			continue
-		}
 		if len(outputs) > 0 {
 			continue
 		}
 
 		result.FinalOutput = lastAssistantText(output)
 		result.History = history
-		outputResults, err := runOutputGuardrails(ctx, rc, current, result.FinalOutput)
+		outputResults, err := runOutputGuardrails(ctx, rc, agent, result.FinalOutput)
 		result.OutputGuardrailResults = outputResults
 		if err != nil {
 			return nil, err
@@ -133,10 +150,146 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 	return nil, &MaxTurnsExceededError{MaxTurns: maxTurns}
 }
 
-func buildChatRequest(instructions string, input []Item, settings ModelSettings, tools []ToolDefinition, handoffs []HandoffDefinition) llm.ChatRequest {
+// completeTurn performs the turn's normal model call, tracing each model
+// invocation. When the call fails with a context overflow and compaction is
+// enabled and the run-scoped recovery budget is still available, it compacts the
+// removable prefix once and retries the exact failed turn once, recording the
+// reactive summary and consuming the budget. It returns the final parsed output
+// and usage, the reactive summary item to append to NewItems, and the effective
+// history (rewritten when reactive compaction succeeded).
+func (r *Runner) completeTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, instructions string, history []Item, settings ModelSettings, recovered *bool) ([]Item, Usage, Item, []Item, error) {
+	req := buildChatRequest(instructions, history, settings, agent.toolDefinitions())
+	resp, err := agent.Model.Complete(ctx, req)
+	var reactiveSummary Item
+	if err != nil {
+		tracer.ModelCallEnded(ctx, agent, req, resp, err)
+		if r.CompactionThreshold == 0 || *recovered {
+			return nil, Usage{}, nil, history, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+		}
+		overflow := terminalOverflow(err)
+		if overflow == nil {
+			return nil, Usage{}, nil, history, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+		}
+		newHistory, summary, retryReq, retryResp, recErr := r.recoverOverflow(ctx, rc, tracer, agent, instructions, history, settings, overflow)
+		if recErr != nil {
+			return nil, Usage{}, nil, history, recErr
+		}
+		*recovered = true
+		reactiveSummary = summary
+		history = newHistory
+		req = retryReq
+		resp = retryResp
+	}
+	output, usage, err := parseChatResponse(resp)
+	tracer.ModelCallEnded(ctx, agent, req, resp, err)
+	if err != nil {
+		return nil, Usage{}, reactiveSummary, history, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	}
+	return output, usage, reactiveSummary, history, nil
+}
+
+// recoverOverflow compacts the removable prefix once and retries the exact
+// failed normal turn once after a context overflow. On success it returns the
+// rewritten effective history, the reactive summary item, and the retried
+// response for the caller to parse and trace. On a bounded failure it returns
+// the original first overflow when no prefix is removable, the summary call
+// terminal-branch overflows, or the retry terminal-branch overflows; a
+// non-overflow terminal summary or retry failure is returned as that
+// operation's failure.
+func (r *Runner) recoverOverflow(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, instructions string, history []Item, settings ModelSettings, firstOverflow error) ([]Item, Item, llm.ChatRequest, *llm.ChatResponse, error) {
+	window, ok := resolveContextWindow(ctx, agent)
+	if !ok {
+		window = compactionTailBudgetMin
+	}
+	prefix, tail, ok := selectCompaction(history, window)
+	if !ok {
+		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, firstOverflow)
+	}
+
+	summaryReq := llm.ChatRequest{
+		Messages:             buildSummaryRequest(prefix),
+		RequestTimeout:       settings.RequestTimeout,
+		Temperature:          settings.Temperature,
+		TopP:                 settings.TopP,
+		MaxTokens:            settings.MaxTokens,
+		ReasoningTokenBudget: settings.ReasoningTokenBudget,
+		ParallelToolCalls:    settings.ParallelToolCalls,
+	}
+	resp, err := agent.Model.Complete(ctx, summaryReq)
+	if err != nil {
+		tracer.ModelCallEnded(ctx, agent, summaryReq, resp, err)
+		if terminalOverflow(err) != nil {
+			return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, firstOverflow)
+		}
+		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	}
+	output, usage, err := parseChatResponse(resp)
+	var summaryText string
+	if err == nil {
+		summaryText, err = assistantContent(output)
+	}
+	// Emit exactly one ModelCallEnded for the summary invocation, carrying the
+	// parse or semantic-validation error.
+	tracer.ModelCallEnded(ctx, agent, summaryReq, resp, err)
+	if err != nil {
+		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	}
+	rc.AddUsage(usage)
+
+	summary := CompactionSummary{Content: summaryText}
+	newHistory := make([]Item, 0, len(tail)+1)
+	newHistory = append(newHistory, summary)
+	newHistory = append(newHistory, tail...)
+
+	retryReq := buildChatRequest(instructions, newHistory, settings, agent.toolDefinitions())
+	retryResp, err := agent.Model.Complete(ctx, retryReq)
+	if err != nil {
+		tracer.ModelCallEnded(ctx, agent, retryReq, retryResp, err)
+		if terminalOverflow(err) != nil {
+			return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, firstOverflow)
+		}
+		return nil, nil, llm.ChatRequest{}, nil, fmt.Errorf("model response for agent %q: %w", agent.Name, err)
+	}
+	return newHistory, summary, retryReq, retryResp, nil
+}
+
+// terminalOverflow returns the *llm.ContextOverflowError reached by following
+// err's terminal branch, or nil when that branch is not an overflow. Ordinary
+// single-error wrappers (such as fmt.Errorf %w) are followed normally; an
+// aggregate (errors.Join) is followed only along its last non-nil branch,
+// matching provider-attempt ordering so an earlier provider's overflow cannot
+// override a terminal non-overflow.
+func terminalOverflow(err error) *llm.ContextOverflowError {
+	for err != nil {
+		if ov, ok := err.(*llm.ContextOverflowError); ok {
+			return ov
+		}
+		switch u := err.(type) {
+		case interface{ Unwrap() []error }:
+			err = lastNonNil(u.Unwrap())
+		case interface{ Unwrap() error }:
+			err = u.Unwrap()
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// lastNonNil returns the last non-nil error in errs, or nil if all are nil.
+func lastNonNil(errs []error) error {
+	for i := len(errs) - 1; i >= 0; i-- {
+		if errs[i] != nil {
+			return errs[i]
+		}
+	}
+	return nil
+}
+
+func buildChatRequest(instructions string, input []Item, settings ModelSettings, tools []ToolDefinition) llm.ChatRequest {
 	return llm.ChatRequest{
 		Messages:             buildChatMessages(instructions, input),
-		Tools:                buildChatTools(tools, handoffs),
+		Tools:                buildChatTools(tools),
 		RequestTimeout:       settings.RequestTimeout,
 		Temperature:          settings.Temperature,
 		TopP:                 settings.TopP,
@@ -176,14 +329,20 @@ func buildChatMessages(instructions string, input []Item) []llm.ChatMessage {
 			messages = append(messages, llm.ChatMessage{Role: "tool", Content: v.Output, ToolCallID: v.CallID})
 		case Reasoning:
 			// Reasoning traces are output-only and never replayed to the model.
+		case CompactionSummary:
+			// Anchored conversation context: a probe question answered by the
+			// effective summary, never a system instruction.
+			flush()
+			messages = append(messages, llm.ChatMessage{Role: "user", Content: compactionProbeQuestion})
+			messages = append(messages, llm.ChatMessage{Role: "assistant", Content: v.Content})
 		}
 	}
 	flush()
 	return messages
 }
 
-func buildChatTools(tools []ToolDefinition, handoffs []HandoffDefinition) []llm.ChatTool {
-	chatTools := make([]llm.ChatTool, 0, len(tools)+len(handoffs))
+func buildChatTools(tools []ToolDefinition) []llm.ChatTool {
+	chatTools := make([]llm.ChatTool, 0, len(tools))
 	for _, tool := range tools {
 		chatTools = append(chatTools, llm.ChatTool{
 			Type: "function",
@@ -192,16 +351,6 @@ func buildChatTools(tools []ToolDefinition, handoffs []HandoffDefinition) []llm.
 				Description: tool.Description,
 				Parameters:  tool.Parameters,
 				Strict:      tool.Strict,
-			},
-		})
-	}
-	for _, handoff := range handoffs {
-		chatTools = append(chatTools, llm.ChatTool{
-			Type: "function",
-			Function: llm.ChatFunctionDefinition{
-				Name:        handoff.ToolName,
-				Description: handoff.ToolDescription,
-				Parameters:  handoff.InputSchema,
 			},
 		})
 	}
@@ -273,45 +422,23 @@ type pendingToolCall struct {
 	tool Tool
 }
 
-// processTurn executes the tool calls in a model response. It returns the
-// next agent when a handoff triggered and the tool output items to append to
-// the history. Empty outputs and a nil next agent mean the turn is final.
-func processTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, output []Item) (*Agent, []Item, error) {
+// processTurn executes the tool calls in a model response. It returns the tool
+// output items to append to the history. Empty outputs mean the turn is final.
+func processTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agent, output []Item) ([]Item, error) {
 	var pending []pendingToolCall
-	var handoff *Handoff
-	var handoffCall ToolCall
-	var rejectedHandoffs []Item
-	var hasToolCall bool
 
 	for _, item := range output {
 		call, ok := item.(ToolCall)
 		if !ok {
 			continue
 		}
-		if h, found := agent.handoffByToolName(call.Name); found {
-			if handoff == nil {
-				handoff = &h
-				handoffCall = call
-				continue
-			}
-			rejectedHandoffs = append(rejectedHandoffs, ToolOutput{
-				CallID: call.ID,
-				Name:   call.Name,
-				Output: "Multiple handoffs detected, ignoring this one.",
-			})
-			continue
-		}
 		tool, found := agent.toolByName(call.Name)
 		if !found {
-			return nil, nil, &ModelBehaviorError{
+			return nil, &ModelBehaviorError{
 				Message: fmt.Sprintf("tool %q not found on agent %q", call.Name, agent.Name),
 			}
 		}
-		hasToolCall = true
 		pending = append(pending, pendingToolCall{call: call, tool: tool})
-	}
-	if handoff != nil && hasToolCall {
-		return nil, nil, &ModelBehaviorError{Message: "response mixed tool calls with a handoff"}
 	}
 
 	toolOutputs := make([]Item, len(pending))
@@ -332,25 +459,10 @@ func processTurn(ctx context.Context, rc *RunContext, tracer Tracer, agent *Agen
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	outputs := append(toolOutputs, rejectedHandoffs...)
-	if handoff == nil {
-		return nil, outputs, nil
-	}
-	if handoff.OnHandoff != nil {
-		if err := handoff.OnHandoff(ctx, rc, handoffCall.Arguments); err != nil {
-			return nil, nil, fmt.Errorf("handoff to agent %q: %w", handoff.Agent.Name, err)
-		}
-	}
-	tracer.Handoff(ctx, agent, handoff.Agent)
-	outputs = append(outputs, ToolOutput{
-		CallID: handoffCall.ID,
-		Name:   handoffCall.Name,
-		Output: fmt.Sprintf(`{"assistant":%q}`, handoff.Agent.Name),
-	})
-	return handoff.Agent, outputs, nil
+	return toolOutputs, nil
 }
 
 // invokeTool runs a single tool invocation, enforcing Tool.Timeout when set.

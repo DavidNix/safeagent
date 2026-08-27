@@ -3,12 +3,18 @@ package agent
 import "sync"
 
 // RunContext carries the caller-provided context value and accumulated model
-// usage through a single agent run. It is passed to tools and guardrails.
+// usage through a single agent run. It is passed to tools and guardrails, and
+// its compaction policy propagates to nested agent tools.
 type RunContext struct {
 	// Context is the value supplied via Runner.Context.
 	Context any
 
 	tracer Tracer
+
+	// CompactionThreshold is the proactive compaction threshold for this run,
+	// inherited by nested agent tools. Zero disables proactive and reactive
+	// compaction.
+	CompactionThreshold float64
 
 	mu    sync.Mutex
 	usage Usage

@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -100,6 +101,33 @@ func (b *CircuitBreaker) Complete(ctx context.Context, req ChatRequest) (*ChatRe
 
 	b.breaker.recordSuccess(decision.wasProbe)
 	return resp, nil
+}
+
+// ContextWindow returns the smallest positive context window known across the
+// primary and fallback providers. Providers whose window cannot be discovered
+// are ignored when another provider is known. If no provider reports a window,
+// the joined discovery errors are returned so callers can remain reactive.
+func (b *CircuitBreaker) ContextWindow(ctx context.Context) (int, error) {
+	providers := append([]*Client{b.primary}, b.fallbacks...)
+	var errs []error
+	smallest := 0
+	for _, provider := range providers {
+		window, err := provider.ContextWindow(ctx)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return 0, ctxErr
+			}
+			errs = append(errs, err)
+			continue
+		}
+		if smallest == 0 || window < smallest {
+			smallest = window
+		}
+	}
+	if smallest == 0 {
+		return 0, fmt.Errorf("discover context window: %w", errors.Join(errs...))
+	}
+	return smallest, nil
 }
 
 func (b *CircuitBreaker) fallback(ctx context.Context, req ChatRequest, errs []error) (*ChatResponse, error) {
@@ -284,6 +312,10 @@ func classifyProviderError(err error) errorDisposition {
 		return errorDisposition{}
 	}
 	if _, ok := errors.AsType[*ResponseTooLargeError](err); ok {
+		return errorDisposition{fallback: true}
+	}
+	// Overflow falls through to fallbacks but never counts against provider health.
+	if _, ok := errors.AsType[*ContextOverflowError](err); ok {
 		return errorDisposition{fallback: true}
 	}
 	if statusErr, ok := errors.AsType[*StatusError](err); ok {
