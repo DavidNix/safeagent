@@ -19,3 +19,6 @@
 [submodule "gents"]
 	path = gents
 	url = https://github.com/source-inc/gents
+[submodule "detent"]
+	path = detent
+	url = https://github.com/digitaldrywood/detent
