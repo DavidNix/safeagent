@@ -88,6 +88,28 @@ func TestGrepTool(t *testing.T) {
 		require.Equal(t, "a.txt:1: default path match", out)
 	})
 
+	t.Run("normalizes uncleaned root-relative paths", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "a.txt"), "needle root")
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700))
+		writeTestFile(t, filepath.Join(dir, "sub", "b.txt"), "needle sub")
+		root := openTestRoot(t, dir)
+
+		for _, tc := range []struct {
+			path string
+			want string
+		}{
+			{path: "./", want: "a.txt:1: needle root\nsub/b.txt:1: needle sub"},
+			{path: "./a.txt", want: "a.txt:1: needle root"},
+			{path: "sub/", want: "sub/b.txt:1: needle sub"},
+			{path: "sub//b.txt", want: "sub/b.txt:1: needle sub"},
+		} {
+			out, err := invoke(t, root, fmt.Sprintf(`{"pattern":"needle","path":%q}`, tc.path))
+			require.NoError(t, err, "path %q", tc.path)
+			require.Equal(t, tc.want, out, "path %q", tc.path)
+		}
+	})
+
 	t.Run("filters files by an include glob recursively", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, "a.go"), "needle in go")
@@ -272,6 +294,10 @@ func TestGrepTool(t *testing.T) {
 		out, err := invoke(t, root, `{"pattern":"needle","path":"linkdir"}`)
 		require.NoError(t, err)
 		require.Empty(t, out)
+
+		outTrailing, err := invoke(t, root, `{"pattern":"needle","path":"linkdir/"}`)
+		require.NoError(t, err)
+		require.Empty(t, outTrailing)
 	})
 
 	t.Run("orders matches by path then numeric line", func(t *testing.T) {
@@ -344,8 +370,7 @@ func TestGrepTool(t *testing.T) {
 		root := openTestRoot(t, dir)
 
 		_, err := invoke(t, root, `{"pattern":"a"}`)
-		require.Error(t, err)
-		require.ErrorContains(t, err, "binary")
+		require.EqualError(t, err, `grep "bin.txt": binary content`)
 	})
 
 	t.Run("rejects a fifo target without blocking", func(t *testing.T) {
@@ -354,8 +379,7 @@ func TestGrepTool(t *testing.T) {
 		root := openTestRoot(t, dir)
 
 		_, err := invoke(t, root, `{"pattern":"x","path":"pipe"}`)
-		require.Error(t, err)
-		require.ErrorContains(t, err, "not a regular file")
+		require.EqualError(t, err, `grep "pipe": not a regular file`)
 	})
 
 	t.Run("skips non-regular entries during a directory search", func(t *testing.T) {
@@ -377,7 +401,7 @@ func TestGrepTool(t *testing.T) {
 		cancel()
 
 		_, err := agent.GrepTool().OnInvoke(ctx, &agent.RunContext{Root: root}, `{"pattern":"hello"}`)
-		require.Error(t, err)
+		require.ErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("cancellation aborts a search in progress", func(t *testing.T) {
@@ -406,6 +430,56 @@ func TestGrepTool(t *testing.T) {
 
 		_, err := invoke(t, root, `{"pattern":"x","include":null}`)
 		require.EqualError(t, err, "parse grep tool arguments: must be a string, not null")
+	})
+
+	t.Run("rejects oversized and overly complex patterns", func(t *testing.T) {
+		root := openTestRoot(t, t.TempDir())
+
+		oversized, err := json.Marshal(map[string]string{"pattern": strings.Repeat("a", (4<<10)+1)})
+		require.NoError(t, err)
+		_, err = invoke(t, root, string(oversized))
+		require.EqualError(t, err, "grep tool pattern exceeds 4096 bytes")
+
+		_, err = invoke(t, root, `{"pattern":"((a{1000}){1000}){100}"}`)
+		require.EqualError(t, err, "grep tool invalid regexp: error parsing regexp: invalid repeat count: `{1000}`")
+
+		complexPattern, err := json.Marshal(map[string]string{"pattern": strings.Repeat("(a|b){20}", 80)})
+		require.NoError(t, err)
+		_, err = invoke(t, root, string(complexPattern))
+		require.EqualError(t, err, "grep tool pattern exceeds complexity limit (4096 instructions)")
+	})
+
+	t.Run("rejects a file exceeding the per-file byte limit", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "too_big.txt"), strings.Repeat("a", (8<<20)+1))
+		root := openTestRoot(t, dir)
+
+		_, err := invoke(t, root, `{"pattern":"needle"}`)
+		require.EqualError(t, err, `grep "too_big.txt": file exceeds 8388608 bytes`)
+	})
+
+	t.Run("rejects oversized raw arguments", func(t *testing.T) {
+		root := openTestRoot(t, t.TempDir())
+		oversized := `{"pattern":"` + strings.Repeat("a", (64<<10)+1) + `"}`
+
+		_, err := invoke(t, root, oversized)
+		require.EqualError(t, err, "grep tool arguments exceed 65536 bytes")
+	})
+
+	t.Run("orders file matches before subdirectory matches on same prefix", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "a"), 0o700))
+		lines := make([]string, 100)
+		for i := range lines {
+			lines[i] = "needle"
+		}
+		writeTestFile(t, filepath.Join(dir, "a", "z.txt"), strings.Join(lines, "\n"))
+		writeTestFile(t, filepath.Join(dir, "a.txt"), "needle in a.txt")
+		root := openTestRoot(t, dir)
+
+		out, err := invoke(t, root, `{"pattern":"needle"}`)
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(out, "a.txt:1: needle in a.txt"), "unexpected output: %q", out)
 	})
 
 	t.Run("requires an active run context root", func(t *testing.T) {

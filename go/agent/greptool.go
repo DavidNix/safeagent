@@ -2,7 +2,6 @@ package agent
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -14,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -28,6 +28,20 @@ const (
 	// maxGrepPreviewRunes caps the preview shown for a matching line. Truncation
 	// is on rune boundaries so a UTF-8 sequence is never split.
 	maxGrepPreviewRunes = 2000
+	// maxGrepArgsBytes bounds raw encoded arguments before JSON decoding.
+	maxGrepArgsBytes = 64 << 10 // 64 KiB
+	// maxGrepPatternBytes caps the raw regular expression string length.
+	maxGrepPatternBytes = 4 << 10 // 4 KiB
+	// maxGrepRegexpInsts caps the compiled regexp/syntax instruction count so
+	// nested repetition patterns cannot allocate excessive memory.
+	maxGrepRegexpInsts = 4096
+	// maxGrepFileBytes caps the bytes streamed from a single file.
+	maxGrepFileBytes = 8 << 20 // 8 MiB
+	// maxGrepTotalBytes caps the aggregate bytes streamed across one search.
+	maxGrepTotalBytes = 64 << 20 // 64 MiB
+	// maxGrepDirEntries caps entries collected from a single directory so huge
+	// directories cannot cause unbounded allocation.
+	maxGrepDirEntries = 10000
 )
 
 // GrepTool returns the confined grep tool. It does not capture a root: each
@@ -42,13 +56,13 @@ const (
 // by path then line. Results are capped at maxGrepMatches matches and each
 // preview at maxGrepPreviewRunes without splitting UTF-8.
 //
-// Searches are native Go: they walk root.FS() and stream each logical line in
-// full through the regular expression with bounded per-line memory, honoring
-// context cancellation throughout. No ignore files are loaded: hidden, .env,
-// and .git paths are eligible. Files must be regular UTF-8 text without binary
-// control bytes; non-regular targets and symlinks that escape the root fail,
-// symlinked directories (including a directly requested one) are not followed,
-// and errors never leak host filesystem paths.
+// Searches are native Go: they walk *os.Root incrementally with bounded
+// directory batches, pattern complexity limits, and per-file/total byte caps,
+// honoring context cancellation throughout. No ignore files are loaded: hidden,
+// .env, and .git paths are eligible. Files must be regular UTF-8 text without
+// binary control bytes; non-regular targets and symlinks that escape the root
+// fail, symlinked directories (including a directly requested one) are not
+// followed, and errors never leak host filesystem paths.
 func GrepTool() Tool {
 	return Tool{
 		Name: grepToolName,
@@ -63,29 +77,8 @@ func GrepTool() Tool {
 
 type grepToolArgs struct {
 	Pattern string        `json:"pattern"`
-	Path    grepArgString `json:"path"`
-	Include grepArgString `json:"include"`
-}
-
-// grepArgString parses an optional string argument. It records presence via Set
-// and rejects an explicit null so a null field is not silently treated as
-// absent.
-type grepArgString struct {
-	Value string
-	Set   bool
-}
-
-func (s *grepArgString) UnmarshalJSON(b []byte) error {
-	if bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
-		return errors.New("must be a string, not null")
-	}
-	var v string
-	if err := json.Unmarshal(b, &v); err != nil {
-		return err
-	}
-	s.Value = v
-	s.Set = true
-	return nil
+	Path    toolArgString `json:"path"`
+	Include toolArgString `json:"include"`
 }
 
 func invokeGrepTool(ctx context.Context, rc *RunContext, arguments string) (string, error) {
@@ -96,27 +89,17 @@ func invokeGrepTool(ctx context.Context, rc *RunContext, arguments string) (stri
 		return "", fmt.Errorf("grep tool: %w", err)
 	}
 
-	var raw json.RawMessage
-	if err := json.Unmarshal([]byte(arguments), &raw); err != nil {
-		return "", fmt.Errorf("parse grep tool arguments: %w", err)
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return "", errors.New("parse grep tool arguments: arguments must be a JSON object")
-	}
 	var args grepToolArgs
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&args); err != nil {
-		return "", fmt.Errorf("parse grep tool arguments: %w", err)
+	if err := decodeToolArgs(grepToolName, maxGrepArgsBytes, arguments, &args); err != nil {
+		return "", err
 	}
 	if args.Pattern == "" {
 		return "", errors.New("grep tool pattern is required")
 	}
 
-	re, err := regexp.Compile(args.Pattern)
+	re, err := compileGrepRegexp(args.Pattern)
 	if err != nil {
-		return "", fmt.Errorf("grep tool invalid regexp: %w", err)
+		return "", err
 	}
 	incGlob := ""
 	if args.Include.Set && args.Include.Value != "" {
@@ -126,12 +109,10 @@ func invokeGrepTool(ctx context.Context, rc *RunContext, arguments string) (stri
 		incGlob = args.Include.Value
 	}
 
-	target := "."
-	if args.Path.Set {
-		target = args.Path.Value
-		if target == "" {
-			target = "."
-		}
+	rawTarget := cmp.Or(args.Path.Value, ".")
+	target, err := normalizeGrepTarget(rawTarget)
+	if err != nil {
+		return "", err
 	}
 
 	matches, err := walkGrep(ctx, rc.Root, target, re, incGlob)
@@ -148,6 +129,89 @@ func invokeGrepTool(ctx context.Context, rc *RunContext, arguments string) (stri
 	return strings.Join(out, "\n"), nil
 }
 
+func compileGrepRegexp(pattern string) (*regexp.Regexp, error) {
+	if len(pattern) > maxGrepPatternBytes {
+		return nil, fmt.Errorf("grep tool pattern exceeds %d bytes", maxGrepPatternBytes)
+	}
+	reAST, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return nil, fmt.Errorf("grep tool invalid regexp: %w", err)
+	}
+	if _, ok := estimateSyntaxCost(reAST, maxGrepRegexpInsts); !ok {
+		return nil, fmt.Errorf("grep tool pattern exceeds complexity limit (%d instructions)", maxGrepRegexpInsts)
+	}
+	simplified := reAST.Simplify()
+	prog, err := syntax.Compile(simplified)
+	if err != nil {
+		return nil, fmt.Errorf("grep tool invalid regexp: %w", err)
+	}
+	if len(prog.Inst) > maxGrepRegexpInsts {
+		return nil, fmt.Errorf("grep tool pattern exceeds complexity limit (%d instructions)", maxGrepRegexpInsts)
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("grep tool invalid regexp: %w", err)
+	}
+	return re, nil
+}
+
+// estimateSyntaxCost bounds the expanded AST size of re before Simplify runs
+// so deeply nested bounded repetitions cannot trigger huge allocations.
+func estimateSyntaxCost(re *syntax.Regexp, limit int) (int, bool) {
+	if re == nil {
+		return 0, true
+	}
+	switch re.Op {
+	case syntax.OpLiteral:
+		cost := max(len(re.Rune), 1)
+		return cost, cost <= limit
+	case syntax.OpCharClass:
+		cost := max(len(re.Rune)/2, 1)
+		return cost, cost <= limit
+	case syntax.OpRepeat:
+		if len(re.Sub) == 0 {
+			return 1, 1 <= limit
+		}
+		sub, ok := estimateSyntaxCost(re.Sub[0], limit)
+		if !ok {
+			return 0, false
+		}
+		factor := max(re.Max, re.Min+1, 1)
+		if re.Max >= 0 {
+			factor = max(re.Max, 1)
+		}
+		if sub > limit/factor {
+			return 0, false
+		}
+		cost := sub * factor
+		return cost, cost <= limit
+	default:
+		cost := 1
+		for _, sub := range re.Sub {
+			sc, ok := estimateSyntaxCost(sub, limit-cost)
+			if !ok {
+				return 0, false
+			}
+			cost += sc
+			if cost > limit {
+				return 0, false
+			}
+		}
+		return cost, true
+	}
+}
+
+func normalizeGrepTarget(raw string) (string, error) {
+	if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) {
+		return "", fmt.Errorf("grep %q: absolute paths are not allowed", sanitizeToolPath(raw))
+	}
+	clean := path.Clean(raw)
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("grep %q: path escapes root", sanitizeToolPath(raw))
+	}
+	return clean, nil
+}
+
 // grepMatch is a single search result, rendered after deterministic sorting.
 type grepMatch struct {
 	path    string
@@ -155,61 +219,32 @@ type grepMatch struct {
 	preview string
 }
 
-// walkGrep searches from target. It Lstats the requested target first so a
-// directly requested symlink is resolved here (never traversed by fs.WalkDir),
-// then walks root.FS() for real directories and regular files. It does not
-// follow symlinked directories but does follow in-root file symlinks, applies
-// the include filter before opening any file or symlink, and stops early once
-// maxGrepMatches have been collected.
+// walkGrep searches from target using bounded *os.Root operations directly.
 func walkGrep(ctx context.Context, root *os.Root, target string, re *regexp.Regexp, incGlob string) ([]grepMatch, error) {
 	li, err := root.Lstat(target)
 	if err != nil {
-		return nil, fmt.Errorf("grep %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+		return nil, fmt.Errorf("grep %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 	}
 	if li.Mode()&os.ModeSymlink != 0 {
 		return grepDirectSymlink(ctx, root, target, re, incGlob)
 	}
+	var totalBytes int64
+	if !li.IsDir() {
+		if !li.Mode().IsRegular() {
+			return nil, fmt.Errorf("grep %q: not a regular file", sanitizeToolPath(target))
+		}
+		if !includeAllowed(incGlob, target) {
+			return nil, nil
+		}
+		var matches []grepMatch
+		if err := grepDirectRegularFile(ctx, root, target, li, re, &matches, &totalBytes); err != nil {
+			return nil, err
+		}
+		return matches, nil
+	}
 
 	matches := make([]grepMatch, 0, min(maxGrepMatches, 16))
-	err = fs.WalkDir(root.FS(), target, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return fmt.Errorf("grep %q: %w", sanitizeReadPath(path), sanitizeReadErr(err))
-		}
-		if len(matches) >= maxGrepMatches {
-			return fs.SkipAll
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			allowed, err := includeAllowed(incGlob, path)
-			if err != nil {
-				return fmt.Errorf("grep %q: invalid include glob: %w", sanitizeReadPath(path), err)
-			}
-			if !allowed {
-				return nil
-			}
-			return grepSymlink(ctx, root, path, re, &matches)
-		}
-		if d.IsDir() {
-			return nil // descend into real directories
-		}
-		if !d.Type().IsRegular() {
-			if path == target {
-				return fmt.Errorf("grep %q: not a regular file", sanitizeReadPath(path))
-			}
-			return nil
-		}
-		allowed, err := includeAllowed(incGlob, path)
-		if err != nil {
-			return fmt.Errorf("grep %q: invalid include glob: %w", sanitizeReadPath(path), err)
-		}
-		if !allowed {
-			return nil
-		}
-		return grepPathFile(ctx, root, path, re, &matches)
-	})
-	if err != nil {
+	if err := walkGrepDir(ctx, root, target, li, re, incGlob, &matches, &totalBytes); err != nil {
 		return nil, err
 	}
 	slices.SortFunc(matches, func(a, b grepMatch) int {
@@ -221,117 +256,253 @@ func walkGrep(ctx context.Context, root *os.Root, target string, re *regexp.Rege
 	return matches, nil
 }
 
+func walkGrepDir(ctx context.Context, root *os.Root, dirPath string, expected os.FileInfo, re *regexp.Regexp, incGlob string, matches *[]grepMatch, totalBytes *int64) error {
+	if len(*matches) >= maxGrepMatches {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	entries, err := readGrepDirEntries(ctx, root, dirPath, expected)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if len(*matches) >= maxGrepMatches {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		childPath := path.Join(dirPath, entry.Name())
+		typ := entry.Type()
+		switch {
+		case typ&fs.ModeSymlink != 0:
+			if !includeAllowed(incGlob, childPath) {
+				continue
+			}
+			if err := grepSymlink(ctx, root, childPath, re, matches, totalBytes); err != nil {
+				return err
+			}
+		case entry.IsDir():
+			subLI, err := root.Lstat(childPath)
+			if err != nil {
+				return fmt.Errorf("grep %q: %w", sanitizeToolPath(childPath), sanitizeToolErr(root, childPath, err))
+			}
+			if subLI.Mode()&os.ModeSymlink != 0 || !subLI.IsDir() {
+				continue
+			}
+			if err := walkGrepDir(ctx, root, childPath, subLI, re, incGlob, matches, totalBytes); err != nil {
+				return err
+			}
+		case typ.IsRegular():
+			if !includeAllowed(incGlob, childPath) {
+				continue
+			}
+			if err := grepPathFile(ctx, root, childPath, re, matches, totalBytes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func readGrepDirEntries(ctx context.Context, root *os.Root, dirPath string, expected os.FileInfo) (entries []fs.DirEntry, err error) {
+	f, err := openReadOnlyNonBlocking(root, dirPath)
+	if err != nil {
+		return nil, fmt.Errorf("grep %q: %w", sanitizeToolPath(dirPath), sanitizeToolErr(root, dirPath, err))
+	}
+	defer func() {
+		if cerr := closeGrepFile(root, f, dirPath); cerr != nil {
+			if err != nil {
+				err = errors.Join(err, cerr)
+				return
+			}
+			entries, err = nil, cerr
+		}
+	}()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("grep %q: %w", sanitizeToolPath(dirPath), sanitizeToolErr(root, dirPath, err))
+	}
+	if !fi.IsDir() || !os.SameFile(expected, fi) {
+		return nil, nil // directory changed into a symlink or non-directory; skip safely
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch, readErr := f.ReadDir(256)
+		entries = append(entries, batch...)
+		if len(entries) > maxGrepDirEntries {
+			return nil, fmt.Errorf("grep %q: directory exceeds %d entries", sanitizeToolPath(dirPath), maxGrepDirEntries)
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("grep %q: %w", sanitizeToolPath(dirPath), sanitizeToolErr(root, dirPath, readErr))
+		}
+		if len(batch) == 0 {
+			break
+		}
+	}
+	// Sort directories with a trailing "/" so "a.txt" precedes "a/z.txt",
+	// matching full-path lexicographical order.
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+		return strings.Compare(grepEntrySortKey(a), grepEntrySortKey(b))
+	})
+	return entries, nil
+}
+
+func grepEntrySortKey(e fs.DirEntry) string {
+	if e.IsDir() {
+		return e.Name() + "/"
+	}
+	return e.Name()
+}
+
 // grepDirectSymlink resolves a directly requested symlink target. It is
 // followed only when it resolves to a regular file; a directly requested
 // symlinked directory is not traversed, and escaping or non-regular targets
 // fail with a host-path-safe error.
 func grepDirectSymlink(ctx context.Context, root *os.Root, target string, re *regexp.Regexp, incGlob string) (result []grepMatch, err error) {
-	allowed, err := includeAllowed(incGlob, target)
-	if err != nil {
-		return nil, fmt.Errorf("grep %q: invalid include glob: %w", sanitizeReadPath(target), err)
-	}
-	if !allowed {
+	if !includeAllowed(incGlob, target) {
 		return nil, nil
 	}
 	f, err := openReadOnlyNonBlocking(root, target)
 	if err != nil {
-		return nil, fmt.Errorf("grep %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+		return nil, fmt.Errorf("grep %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 	}
 	defer func() {
-		if cerr := closeGrepFile(f, target); cerr != nil {
+		if cerr := closeGrepFile(root, f, target); cerr != nil {
 			if err != nil {
 				err = errors.Join(err, cerr)
-			} else {
-				result, err = nil, cerr
+				return
 			}
+			result, err = nil, cerr
 		}
 	}()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("grep %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+		return nil, fmt.Errorf("grep %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 	}
 	switch {
 	case fi.IsDir():
 		return nil, nil // do not traverse a directly requested symlinked directory
 	case !fi.Mode().IsRegular():
-		return nil, fmt.Errorf("grep %q: not a regular file", sanitizeReadPath(target))
+		return nil, fmt.Errorf("grep %q: not a regular file", sanitizeToolPath(target))
 	}
 	var matches []grepMatch
-	if gerr := grepFile(ctx, f, target, re, &matches); gerr != nil {
+	var totalBytes int64
+	if gerr := grepFile(ctx, root, f, target, re, &matches, &totalBytes); gerr != nil {
 		return nil, gerr
 	}
 	return matches, nil
 }
 
-// grepPathFile opens and searches a regular file found during the walk.
-func grepPathFile(ctx context.Context, root *os.Root, path string, re *regexp.Regexp, matches *[]grepMatch) (err error) {
-	f, err := openReadOnlyNonBlocking(root, path)
+func grepDirectRegularFile(ctx context.Context, root *os.Root, target string, expected os.FileInfo, re *regexp.Regexp, matches *[]grepMatch, totalBytes *int64) (err error) {
+	f, err := openReadOnlyNonBlocking(root, target)
 	if err != nil {
-		return fmt.Errorf("grep %q: %w", sanitizeReadPath(path), sanitizeReadErr(err))
+		return fmt.Errorf("grep %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 	}
 	defer func() {
-		if cerr := closeGrepFile(f, path); cerr != nil {
+		if cerr := closeGrepFile(root, f, target); cerr != nil {
 			if err != nil {
 				err = errors.Join(err, cerr)
-			} else {
-				err = cerr
+				return
 			}
+			err = cerr
 		}
 	}()
-	return grepFile(ctx, f, path, re, matches)
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("grep %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(expected, fi) {
+		return fmt.Errorf("grep %q: not a regular file", sanitizeToolPath(target))
+	}
+	return grepFile(ctx, root, f, target, re, matches, totalBytes)
+}
+
+// grepPathFile opens and searches a regular file found during the walk.
+func grepPathFile(ctx context.Context, root *os.Root, filePath string, re *regexp.Regexp, matches *[]grepMatch, totalBytes *int64) (err error) {
+	f, err := openReadOnlyNonBlocking(root, filePath)
+	if err != nil {
+		return fmt.Errorf("grep %q: %w", sanitizeToolPath(filePath), sanitizeToolErr(root, filePath, err))
+	}
+	defer func() {
+		if cerr := closeGrepFile(root, f, filePath); cerr != nil {
+			if err != nil {
+				err = errors.Join(err, cerr)
+				return
+			}
+			err = cerr
+		}
+	}()
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("grep %q: %w", sanitizeToolPath(filePath), sanitizeToolErr(root, filePath, err))
+	}
+	if fi.IsDir() || !fi.Mode().IsRegular() {
+		return nil // skip targets swapped to non-regular files or directories after enumeration
+	}
+	return grepFile(ctx, root, f, filePath, re, matches, totalBytes)
 }
 
 // grepSymlink resolves a symlink found during the walk. In-root file symlinks
 // are searched; symlinked directories and other non-regular targets are not
 // followed. A symlink that escapes the root fails.
-func grepSymlink(ctx context.Context, root *os.Root, path string, re *regexp.Regexp, matches *[]grepMatch) (err error) {
-	f, err := openReadOnlyNonBlocking(root, path)
+func grepSymlink(ctx context.Context, root *os.Root, filePath string, re *regexp.Regexp, matches *[]grepMatch, totalBytes *int64) (err error) {
+	f, err := openReadOnlyNonBlocking(root, filePath)
 	if err != nil {
-		return fmt.Errorf("grep %q: %w", sanitizeReadPath(path), sanitizeReadErr(err))
+		return fmt.Errorf("grep %q: %w", sanitizeToolPath(filePath), sanitizeToolErr(root, filePath, err))
 	}
 	defer func() {
-		if cerr := closeGrepFile(f, path); cerr != nil {
+		if cerr := closeGrepFile(root, f, filePath); cerr != nil {
 			if err != nil {
 				err = errors.Join(err, cerr)
-			} else {
-				err = cerr
+				return
 			}
+			err = cerr
 		}
 	}()
 	fi, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("grep %q: %w", sanitizeReadPath(path), sanitizeReadErr(err))
+		return fmt.Errorf("grep %q: %w", sanitizeToolPath(filePath), sanitizeToolErr(root, filePath, err))
 	}
 	switch {
 	case fi.IsDir(), !fi.Mode().IsRegular():
 		return nil // do not follow symlinked dirs or non-regular targets
 	}
-	return grepFile(ctx, f, path, re, matches)
+	return grepFile(ctx, root, f, filePath, re, matches, totalBytes)
 }
 
 // closeGrepFile closes f and returns a host-path-safe error if close fails.
-func closeGrepFile(f *os.File, path string) error {
+func closeGrepFile(root *os.Root, f *os.File, filePath string) error {
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("grep %q: %w", sanitizeReadPath(path), sanitizeReadErr(err))
+		return fmt.Errorf("grep %q: %w", sanitizeToolPath(filePath), sanitizeToolErr(root, filePath, err))
 	}
 	return nil
 }
 
-// includeAllowed reports whether path passes the include glob, matched against
-// the file's base name. An empty glob allows every path.
-func includeAllowed(incGlob, p string) (bool, error) {
+// includeAllowed reports whether p passes the pre-validated include glob,
+// matched against the file's base name. An empty glob allows every path.
+func includeAllowed(incGlob, p string) bool {
 	if incGlob == "" {
-		return true, nil
+		return true
 	}
-	return path.Match(incGlob, filepath.Base(p))
+	matched, err := path.Match(incGlob, path.Base(p))
+	return err == nil && matched
 }
 
 // grepFile streams an open file one logical line at a time, matching each full
 // line via the regular expression with bounded memory while validating UTF-8
 // and binary content across the entire line and capturing a bounded preview.
-func grepFile(ctx context.Context, f *os.File, p string, re *regexp.Regexp, matches *[]grepMatch) error {
+func grepFile(ctx context.Context, root *os.Root, f *os.File, p string, re *regexp.Regexp, matches *[]grepMatch, totalBytes *int64) error {
 	br := bufio.NewReaderSize(f, 32<<10)
 	line := 0
+	var fileBytes int64
 	for {
 		if len(*matches) >= maxGrepMatches {
 			return nil
@@ -343,9 +514,16 @@ func grepFile(ctx context.Context, f *os.File, p string, re *regexp.Regexp, matc
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
-			return fmt.Errorf("grep %q: %w", sanitizeReadPath(p), sanitizeReadErr(err))
+			return fmt.Errorf("grep %q: %w", sanitizeToolPath(p), sanitizeToolErr(root, p, err))
 		}
-		lm := &lineMatcher{br: br, ctx: ctx, path: p}
+		lm := &lineMatcher{
+			br:         br,
+			ctx:        ctx,
+			root:       root,
+			path:       p,
+			fileBytes:  &fileBytes,
+			totalBytes: totalBytes,
+		}
 		matched := re.MatchReader(lm)
 		if err := lm.err; err != nil {
 			return err
@@ -368,20 +546,37 @@ func grepFile(ctx context.Context, f *os.File, p string, re *regexp.Regexp, matc
 }
 
 // lineMatcher feeds the runes of one logical line to a regexp engine, validating
-// UTF-8 and binary content and capturing the first maxGrepPreviewRunes as the
-// preview. It returns io.EOF at the line's end — a CRLF sequence is treated as
-// a single terminator, while a standalone CR is line content — so a pattern
-// never matches across line boundaries, while storing any validation error in
-// err for the caller to check even though the regexp engine swallows read
-// errors.
+// UTF-8 and binary content, enforcing per-file and total-walk byte budgets, and
+// capturing the first maxGrepPreviewRunes as the preview. It returns io.EOF at
+// the line's end — a CRLF sequence is treated as a single terminator, while a
+// standalone CR is line content — so a pattern never matches across line
+// boundaries, while storing any validation error in err for the caller to check
+// even though the regexp engine swallows read errors.
 type lineMatcher struct {
 	br           *bufio.Reader
 	ctx          context.Context
+	root         *os.Root
 	path         string
+	fileBytes    *int64
+	totalBytes   *int64
 	preview      []byte
 	previewRunes int
 	err          error
 	done         bool
+}
+
+func (m *lineMatcher) chargeBytes(n int64) error {
+	*m.fileBytes += n
+	if *m.fileBytes > maxGrepFileBytes {
+		m.err = fmt.Errorf("grep %q: file exceeds %d bytes", sanitizeToolPath(m.path), maxGrepFileBytes)
+		return m.err
+	}
+	*m.totalBytes += n
+	if *m.totalBytes > maxGrepTotalBytes {
+		m.err = fmt.Errorf("grep %q: total search exceeds %d bytes", sanitizeToolPath(m.path), maxGrepTotalBytes)
+		return m.err
+	}
+	return nil
 }
 
 func (m *lineMatcher) ReadRune() (rune, int, error) {
@@ -401,15 +596,18 @@ func (m *lineMatcher) ReadRune() (rune, int, error) {
 			m.done = true
 			return 0, 0, io.EOF
 		}
-		m.err = fmt.Errorf("grep %q: %w", sanitizeReadPath(m.path), sanitizeReadErr(err))
+		m.err = fmt.Errorf("grep %q: %w", sanitizeToolPath(m.path), sanitizeToolErr(m.root, m.path, err))
 		return 0, 0, m.err
 	}
+	if err := m.chargeBytes(int64(size)); err != nil {
+		return 0, 0, err
+	}
 	if rn == utf8.RuneError && size == 1 {
-		m.err = fmt.Errorf("grep %q: not valid UTF-8 text", sanitizeReadPath(m.path))
+		m.err = fmt.Errorf("grep %q: not valid UTF-8 text", sanitizeToolPath(m.path))
 		return 0, 0, m.err
 	}
 	if isBinaryRune(rn) {
-		m.err = fmt.Errorf("grep %q: binary content", sanitizeReadPath(m.path))
+		m.err = fmt.Errorf("grep %q: binary content", sanitizeToolPath(m.path))
 		return 0, 0, m.err
 	}
 	switch rn {
@@ -417,15 +615,22 @@ func (m *lineMatcher) ReadRune() (rune, int, error) {
 		// Recognize CRLF as a single logical terminator: consume the LF and end
 		// the line without exposing the CR to the matcher or the preview. A
 		// standalone CR (not followed by LF) is preserved as line content.
-		if next, perr := m.br.Peek(1); perr == nil && next[0] == '\n' {
-			if _, _, cerr := m.br.ReadRune(); cerr != nil {
-				m.err = fmt.Errorf("grep %q: %w", sanitizeReadPath(m.path), sanitizeReadErr(cerr))
+		next, perr := m.br.Peek(1)
+		switch {
+		case perr == nil && next[0] == '\n':
+			if _, cerr := m.br.ReadByte(); cerr != nil {
+				m.err = fmt.Errorf("grep %q: %w", sanitizeToolPath(m.path), sanitizeToolErr(m.root, m.path, cerr))
 				return 0, 0, m.err
+			}
+			if err := m.chargeBytes(1); err != nil {
+				return 0, 0, err
 			}
 			m.done = true
 			return 0, 0, io.EOF
+		case perr != nil && !errors.Is(perr, io.EOF):
+			m.err = fmt.Errorf("grep %q: %w", sanitizeToolPath(m.path), sanitizeToolErr(m.root, m.path, perr))
+			return 0, 0, m.err
 		}
-		// Expose a standalone CR as content.
 	case '\n':
 		m.done = true
 		return 0, 0, io.EOF

@@ -228,16 +228,18 @@ during reads. Requesting an `offset` beyond the 1 MiB prefix returns empty
 output.
 
 `GrepTool` ("grep") searches eligible text files under a root-relative `path`
-(default `.`) for a Go regular expression in `pattern`, optionally filtered by
-an `include` glob. Output is `path:line: preview`, ordered by path then line,
-capped at 100 matches with each preview truncated to 2,000 runes without
-splitting UTF-8. Searches stream each logical line in full with bounded
-memory; symlinked directories (including a directly requested one) are not
-followed.
+(default `.`) for a Go regular expression in `pattern` (capped at 4 KiB and
+4,096 compiled instructions), optionally filtered by an `include` glob. Output
+is `path:line: preview`, ordered by path then line, capped at 100 matches with
+each preview truncated to 2,000 runes without splitting UTF-8. Searches walk
+`*os.Root` incrementally with bounded directory batches (up to 10,000 entries
+per directory) and per-file/total byte caps (8 MiB per file, 64 MiB per search),
+streaming each logical line in full with bounded memory; symlinked directories
+(including a directly requested one) are not followed.
 
 `os.Root` defines the confinement: production target operations use only
-`*os.Root` methods or `root.FS()` — never subprocesses, package-level
-target-path filesystem helpers, or unrestricted directory walking.
+`*os.Root` methods — never subprocesses, package-level target-path filesystem
+helpers, or unrestricted directory walking.
 
 ### Tool errors and timeouts
 
