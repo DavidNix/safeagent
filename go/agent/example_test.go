@@ -250,6 +250,68 @@ func ExampleGrepTool() {
 	// grep: hello.txt:1: Hello, world!
 }
 
+func ExampleEditTool() {
+	dir, err := os.MkdirTemp("", "edit-tool")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			fmt.Println(err)
+		}
+	}()
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			fmt.Println(err)
+		}
+	}()
+
+	created, err := agent.EditTool().OnInvoke(context.Background(), &agent.RunContext{Root: root},
+		`{"filePath":"hello.txt","new":"Hello, world!\n"}`)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println(created)
+
+	updated, err := agent.EditTool().OnInvoke(context.Background(), &agent.RunContext{Root: root},
+		`{"filePath":"hello.txt","old":"world","new":"SafeAgent"}`)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println(updated)
+
+	read, err := agent.ReadTool().OnInvoke(context.Background(), &agent.RunContext{Root: root},
+		`{"filePath":"hello.txt"}`)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println("read:", read)
+
+	grep, err := agent.GrepTool().OnInvoke(context.Background(), &agent.RunContext{Root: root},
+		`{"pattern":"SafeAgent"}`)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println("grep:", grep)
+
+	// Output:
+	// created hello.txt
+	// updated hello.txt
+	// read: 1: Hello, SafeAgent!
+	// grep: hello.txt:1: Hello, SafeAgent!
+}
+
 func ExampleInputGuardrail() {
 	guarded := &agent.Agent{
 		Name: "guarded",
