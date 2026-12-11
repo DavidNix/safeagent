@@ -180,10 +180,10 @@ the run's accumulated `Usage`.
 
 ### Confined file access
 
-The built-in `ReadTool` operates only through the caller-owned `*os.Root` set on
-an agent, so an agent can never touch paths outside the directory it is granted.
-The root is snapshotted into each run and is never captured by a tool at
-construction:
+Built-in file tools (`ReadTool`, `GrepTool`) operate only through the
+caller-owned `*os.Root` set on an agent, so an agent can never touch paths
+outside the directory it is granted. The root is snapshotted into each run and
+is never captured by a tool at construction:
 
 ```go
 root, err := os.OpenRoot("/path/to/workspace") // caller owns root
@@ -198,6 +198,7 @@ assistant := &agent.Agent{
 	Root:  root,
 	Tools: []agent.Tool{
 		agent.ReadTool(),
+		agent.GrepTool(),
 	},
 }
 ```
@@ -208,11 +209,11 @@ without a root fails validation. Each tool uses the run's snapshotted root —
 never a path captured at construction.
 
 **Root-only policy.** There is no secret or Git filtering: `.env`, `.git`, and
-every other eligible in-root path are readable text. Paths are confined to the
-root: `..` traversal, absolute paths, and symlinks that escape the root fail,
-and errors never leak host filesystem paths. In-root symlink parents are
-allowed. Non-regular targets such as FIFOs are rejected, and only regular UTF-8
-text without binary control bytes is accepted.
+every other eligible in-root path are readable and searchable text. Both tools
+confine paths to the root: `..` traversal, absolute paths, and symlinks that
+escape the root fail, and errors never leak host filesystem paths. In-root
+symlink parents are allowed. Non-regular targets such as FIFOs are rejected,
+and only regular UTF-8 text without binary control bytes is accepted.
 
 `ReadTool` ("read") takes a root-relative `filePath` and returns line-numbered
 UTF-8 text for a regular file (`1: ...`) or a sorted directory listing
@@ -226,9 +227,17 @@ and directory listing names are each capped at the first 1 MiB read from byte 0
 during reads. Requesting an `offset` beyond the 1 MiB prefix returns empty
 output.
 
+`GrepTool` ("grep") searches eligible text files under a root-relative `path`
+(default `.`) for a Go regular expression in `pattern`, optionally filtered by
+an `include` glob. Output is `path:line: preview`, ordered by path then line,
+capped at 100 matches with each preview truncated to 2,000 runes without
+splitting UTF-8. Searches stream each logical line in full with bounded
+memory; symlinked directories (including a directly requested one) are not
+followed.
+
 `os.Root` defines the confinement: production target operations use only
-`*os.Root` methods — never subprocesses, package-level target-path filesystem
-helpers, or unrestricted directory walking.
+`*os.Root` methods or `root.FS()` — never subprocesses, package-level
+target-path filesystem helpers, or unrestricted directory walking.
 
 ### Tool errors and timeouts
 
