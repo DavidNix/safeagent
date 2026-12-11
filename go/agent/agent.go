@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -20,6 +21,11 @@ type Agent struct {
 	InstructionsFunc func(ctx context.Context, rc *RunContext, agent *Agent) (string, error)
 	// Model produces responses for the agent.
 	Model Model
+	// Root confines built-in file tools to a caller-owned *os.Root. It is
+	// snapshotted into each run's RunContext and never closed by SafeAgent;
+	// callers open it with os.OpenRoot and close it after all runs. Setting
+	// Root grants no tools automatically; register ReadTool explicitly.
+	Root *os.Root
 	// ContextWindow overrides the model's discovered context window in tokens.
 	// Zero discovers the limit from the model when it supports ContextWindowModel;
 	// a positive value takes precedence over discovery.
@@ -110,6 +116,9 @@ func (a *Agent) validate() error {
 		}
 		if tool.OnInvoke == nil {
 			return &UserError{Message: fmt.Sprintf("agent %q tool %q has no OnInvoke callback", a.Name, tool.Name)}
+		}
+		if tool.rooted && a.Root == nil {
+			return &UserError{Message: fmt.Sprintf("agent %q tool %q requires a Root", a.Name, tool.Name)}
 		}
 		if _, exists := functionNames[tool.Name]; exists {
 			return &UserError{Message: fmt.Sprintf("agent %q has duplicate function name %q", a.Name, tool.Name)}
