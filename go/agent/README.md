@@ -259,7 +259,8 @@ serialized per underlying root directory (identified by inode, so distinct
 `*os.Root` handles over the same directory share one gate) and updates commit
 atomically via a same-directory temp file (`Chmod`, `Sync`, `Close`,
 `os.SameFile` identity revalidation, `Rename`), preserving BOM, line endings,
-trailing-newline state, and mode bits.
+trailing-newline state, and standard permission bits (stripping setuid, setgid,
+and sticky bits).
 
 `os.Root` defines the confinement: production target operations use only
 `*os.Root` methods — never subprocesses, package-level target-path filesystem

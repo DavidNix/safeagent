@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/DavidNix/safeagent/go/agent"
@@ -69,12 +70,12 @@ func TestEditTool(t *testing.T) {
 		require.Equal(t, "keep\nkeep2\n", string(got))
 	})
 
-	t.Run("preserves UTF-8 BOM, mixed line endings, trailing newline state, and mode", func(t *testing.T) {
+	t.Run("preserves UTF-8 BOM, mixed line endings, trailing newline state, and permissions while stripping sticky bit", func(t *testing.T) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "script.sh")
 		initial := "\xef\xbb\xbfone\r\ntwo\nthree"
 		require.NoError(t, os.WriteFile(p, []byte(initial), 0o750))
-		require.NoError(t, os.Chmod(p, 0o750))
+		require.NoError(t, os.Chmod(p, 0o750|os.ModeSticky))
 		root := openTestRoot(t, dir)
 
 		out, err := invoke(t, root, marshalEditArgs(t, map[string]any{
@@ -92,6 +93,7 @@ func TestEditTool(t *testing.T) {
 		info, err := os.Stat(p)
 		require.NoError(t, err)
 		require.Equal(t, os.FileMode(0o750), info.Mode().Perm())
+		require.Zero(t, info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky))
 	})
 
 	t.Run("preserves trailing newline when present", func(t *testing.T) {
@@ -143,6 +145,51 @@ func TestEditTool(t *testing.T) {
 		got, err := os.ReadFile(filepath.Join(dir, "empty.txt"))
 		require.NoError(t, err)
 		require.Empty(t, got)
+	})
+
+	t.Run("creates and updates through an in-root symlinked parent directory", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "real"), 0o700))
+		require.NoError(t, os.Symlink("real", filepath.Join(dir, "linkdir")))
+		root := openTestRoot(t, dir)
+
+		out, err := invoke(t, root, marshalEditArgs(t, map[string]any{
+			"filePath": "linkdir/doc.txt",
+			"new":      "hello",
+		}))
+		require.NoError(t, err)
+		require.Equal(t, "created linkdir/doc.txt", out)
+
+		out, err = invoke(t, root, marshalEditArgs(t, map[string]any{
+			"filePath": "linkdir/doc.txt",
+			"old":      "hello",
+			"new":      "world",
+		}))
+		require.NoError(t, err)
+		require.Equal(t, "updated linkdir/doc.txt", out)
+
+		got, err := os.ReadFile(filepath.Join(dir, "real", "doc.txt"))
+		require.NoError(t, err)
+		require.Equal(t, "world", string(got))
+	})
+
+	t.Run("updates a file with a 250-byte basename without ENAMETOOLONG", func(t *testing.T) {
+		dir := t.TempDir()
+		longName := strings.Repeat("n", 250)
+		writeTestFile(t, filepath.Join(dir, longName), "before")
+		root := openTestRoot(t, dir)
+
+		out, err := invoke(t, root, marshalEditArgs(t, map[string]any{
+			"filePath": longName,
+			"old":      "before",
+			"new":      "after",
+		}))
+		require.NoError(t, err)
+		require.Equal(t, "updated "+longName, out)
+
+		got, err := os.ReadFile(filepath.Join(dir, longName))
+		require.NoError(t, err)
+		require.Equal(t, "after", string(got))
 	})
 
 	t.Run("fails create-only when old is omitted and target already exists", func(t *testing.T) {
@@ -279,16 +326,14 @@ func TestEditTool(t *testing.T) {
 			"old":      "x",
 			"new":      "y",
 		}))
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "not a regular file")
+		require.EqualError(t, err, `edit "subdir": not a regular file`)
 
 		_, err = invoke(t, root, marshalEditArgs(t, map[string]any{
 			"filePath": "pipe",
 			"old":      "x",
 			"new":      "y",
 		}))
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "not a regular file")
+		require.EqualError(t, err, `edit "pipe": not a regular file`)
 	})
 
 	t.Run("rejects binary and invalid UTF-8 content", func(t *testing.T) {
@@ -337,23 +382,35 @@ func TestEditTool(t *testing.T) {
 			"old":      "a",
 			"new":      "b",
 		}))
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "exceeds")
+		require.EqualError(t, err, `edit "oversized.txt": file exceeds 1048576 bytes`)
 
 		_, err = invoke(t, root, marshalEditArgs(t, map[string]any{
 			"filePath": "near_cap.txt",
 			"old":      "HEAD",
 			"new":      strings.Repeat("H", 20),
 		}))
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "exceeds")
+		require.EqualError(t, err, `edit update "near_cap.txt": content exceeds 1048576 bytes`)
 
 		_, err = invoke(t, root, marshalEditArgs(t, map[string]any{
 			"filePath": "too_big.txt",
 			"new":      strings.Repeat("c", (1<<20)+1),
 		}))
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "exceeds")
+		require.EqualError(t, err, `edit create "too_big.txt": content exceeds 1048576 bytes`)
+	})
+
+	t.Run("detects target swap between lstat and open before reading content", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "swap.txt"), "first")
+		writeTestFile(t, filepath.Join(dir, "other.txt"), "other")
+		root := openTestRoot(t, dir)
+
+		ctx := &editPreOpenSwapCtx{Context: t.Context(), dir: dir}
+		_, err := agent.EditTool().OnInvoke(ctx, &agent.RunContext{Root: root}, marshalEditArgs(t, map[string]any{
+			"filePath": "swap.txt",
+			"old":      "other",
+			"new":      "clobbered",
+		}))
+		require.EqualError(t, err, `edit "swap.txt": target changed since preflight`)
 	})
 
 	t.Run("detects external target replacement during update preparation", func(t *testing.T) {
@@ -367,8 +424,7 @@ func TestEditTool(t *testing.T) {
 			"old":      "original",
 			"new":      "mine",
 		}))
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "target changed since preflight")
+		require.EqualError(t, err, `edit update "a.txt": target changed since preflight`)
 
 		got, readErr := os.ReadFile(filepath.Join(dir, "a.txt"))
 		require.NoError(t, readErr)
@@ -401,6 +457,31 @@ func TestEditTool(t *testing.T) {
 		cancel()
 
 		_, err := agent.EditTool().OnInvoke(ctx, &agent.RunContext{Root: root}, `{"filePath":"a.txt","new":"x"}`)
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("honors context cancellation while waiting on the root gate", func(t *testing.T) {
+		dir := t.TempDir()
+		root := openTestRoot(t, dir)
+
+		holderCtx := &editGateHoldCtx{
+			Context: t.Context(),
+			dir:     dir,
+			held:    make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		g, _ := errgroup.WithContext(t.Context())
+		g.Go(func() error {
+			_, err := agent.EditTool().OnInvoke(holderCtx, &agent.RunContext{Root: root}, `{"filePath":"hold.txt","new":"held"}`)
+			return err
+		})
+		<-holderCtx.held
+
+		waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+		cancelWaiter()
+		_, err := agent.EditTool().OnInvoke(waiterCtx, &agent.RunContext{Root: root}, `{"filePath":"other.txt","new":"x"}`)
+		close(holderCtx.release)
+		require.NoError(t, g.Wait())
 		require.ErrorIs(t, err, context.Canceled)
 	})
 
@@ -501,7 +582,7 @@ func (c *editTempSwapCtx) Err() error {
 		return c.Context.Err()
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".a.txt.tmp") {
+		if strings.HasPrefix(e.Name(), ".edit.tmp.") {
 			c.once.Do(func() {
 				target := filepath.Join(c.dir, "a.txt")
 				if os.Remove(target) == nil {
@@ -510,6 +591,43 @@ func (c *editTempSwapCtx) Err() error {
 			})
 			break
 		}
+	}
+	return c.Context.Err()
+}
+
+type editPreOpenSwapCtx struct {
+	context.Context
+	dir   string
+	calls atomic.Int64
+	once  sync.Once
+}
+
+func (c *editPreOpenSwapCtx) Err() error {
+	// Invoke order: (1) invokeEditTool entry, (2) post-lock before updateEditFile,
+	// (3) inside readEditTarget immediately after Lstat and before openReadOnlyNonBlocking.
+	if c.calls.Add(1) >= 3 {
+		target := filepath.Join(c.dir, "swap.txt")
+		c.once.Do(func() {
+			if os.Remove(target) == nil {
+				_ = os.Symlink("other.txt", target)
+			}
+		})
+	}
+	return c.Context.Err()
+}
+
+type editGateHoldCtx struct {
+	context.Context
+	dir     string
+	once    sync.Once
+	held    chan struct{}
+	release chan struct{}
+}
+
+func (c *editGateHoldCtx) Err() error {
+	if _, err := os.Lstat(filepath.Join(c.dir, "hold.txt")); err == nil {
+		c.once.Do(func() { close(c.held) })
+		<-c.release
 	}
 	return c.Context.Err()
 }

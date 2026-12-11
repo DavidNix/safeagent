@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -36,10 +36,10 @@ const (
 //
 // When "old" is provided, EditTool replaces its exact single occurrence in an
 // existing regular, non-symlink UTF-8 text file with "new", preserving BOM,
-// line endings, trailing-newline state, and mode bits via an atomic temp file
-// rename. When "old" is omitted, EditTool is create-only: it creates missing
-// parent directories and writes "new" exclusively, failing if the target
-// already exists.
+// line endings, trailing-newline state, and permission bits via an atomic temp
+// file rename. When "old" is omitted, EditTool is create-only: it creates
+// missing parent directories and writes "new" exclusively, failing if the
+// target already exists.
 func EditTool() Tool {
 	return Tool{
 		Name: editToolName,
@@ -53,29 +53,9 @@ func EditTool() Tool {
 }
 
 type editToolArgs struct {
-	FilePath editArgString `json:"filePath"`
-	Old      editArgString `json:"old"`
-	New      editArgString `json:"new"`
-}
-
-// editArgString parses a string argument while tracking presence via Set and
-// rejecting explicit JSON null values.
-type editArgString struct {
-	Value string
-	Set   bool
-}
-
-func (s *editArgString) UnmarshalJSON(b []byte) error {
-	if bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
-		return errors.New("must be a string, not null")
-	}
-	var v string
-	if err := json.Unmarshal(b, &v); err != nil {
-		return err
-	}
-	s.Value = v
-	s.Set = true
-	return nil
+	FilePath toolArgString `json:"filePath"`
+	Old      toolArgString `json:"old"`
+	New      toolArgString `json:"new"`
 }
 
 func invokeEditTool(ctx context.Context, rc *RunContext, arguments string) (string, error) {
@@ -91,7 +71,7 @@ func invokeEditTool(ctx context.Context, rc *RunContext, arguments string) (stri
 		return "", err
 	}
 	if err := checkEditPath(args.FilePath.Value); err != nil {
-		return "", fmt.Errorf("edit %q: %w", sanitizeReadPath(args.FilePath.Value), err)
+		return "", fmt.Errorf("edit %q: %w", sanitizeToolPath(args.FilePath.Value), err)
 	}
 
 	if !args.Old.Set {
@@ -117,22 +97,9 @@ func invokeEditTool(ctx context.Context, rc *RunContext, arguments string) (stri
 }
 
 func parseEditArgs(arguments string) (editToolArgs, error) {
-	if len(arguments) > maxEditArgsBytes {
-		return editToolArgs{}, fmt.Errorf("edit tool arguments exceed %d bytes", maxEditArgsBytes)
-	}
-	var raw json.RawMessage
-	if err := json.Unmarshal([]byte(arguments), &raw); err != nil {
-		return editToolArgs{}, fmt.Errorf("parse edit tool arguments: %w", err)
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return editToolArgs{}, errors.New("parse edit tool arguments: arguments must be a JSON object")
-	}
 	var args editToolArgs
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&args); err != nil {
-		return editToolArgs{}, fmt.Errorf("parse edit tool arguments: %w", err)
+	if err := decodeToolArgs(editToolName, maxEditArgsBytes, arguments, &args); err != nil {
+		return editToolArgs{}, err
 	}
 	if !args.FilePath.Set || args.FilePath.Value == "" {
 		return editToolArgs{}, errors.New("edit tool filePath is required")
@@ -153,7 +120,13 @@ func checkEditPath(p string) error {
 	if strings.HasPrefix(p, "/") || filepath.IsAbs(p) {
 		return errors.New("absolute edit paths are not allowed")
 	}
-	if path.Clean(p) != p {
+	if strings.ContainsRune(p, '\\') {
+		return errors.New("edit path is not canonical")
+	}
+	if slices.Contains(strings.Split(p, "/"), "..") {
+		return errors.New("edit path escapes root")
+	}
+	if !fs.ValidPath(p) || path.Clean(p) != p {
 		return errors.New("edit path is not canonical")
 	}
 	return nil
@@ -161,29 +134,31 @@ func checkEditPath(p string) error {
 
 func validateEditContent(target, op string, content []byte) error {
 	if len(content) > maxEditBytes {
-		return fmt.Errorf("edit %s %q: content exceeds %d bytes", op, sanitizeReadPath(target), maxEditBytes)
+		return fmt.Errorf("edit %s %q: content exceeds %d bytes", op, sanitizeToolPath(target), maxEditBytes)
 	}
 	if !utf8.Valid(content) {
-		return fmt.Errorf("edit %s %q: not valid UTF-8 text", op, sanitizeReadPath(target))
+		return fmt.Errorf("edit %s %q: not valid UTF-8 text", op, sanitizeToolPath(target))
 	}
 	if isBinary(content) {
-		return fmt.Errorf("edit %s %q: binary content", op, sanitizeReadPath(target))
+		return fmt.Errorf("edit %s %q: binary content", op, sanitizeToolPath(target))
 	}
 	return nil
 }
 
 func createEditFile(ctx context.Context, root *os.Root, target string, content []byte) (string, error) {
-	if _, err := root.Lstat(target); err == nil {
-		return "", fmt.Errorf("edit %q: target already exists", sanitizeReadPath(target))
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", fmt.Errorf("edit create %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+	_, err := root.Lstat(target)
+	switch {
+	case err == nil:
+		return "", fmt.Errorf("edit %q: target already exists", sanitizeToolPath(target))
+	case !errors.Is(err, fs.ErrNotExist):
+		return "", fmt.Errorf("edit create %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 	}
 	if dir := path.Dir(target); dir != "." {
 		if err := ctx.Err(); err != nil {
 			return "", fmt.Errorf("edit tool: %w", err)
 		}
 		if err := root.MkdirAll(dir, 0o755); err != nil {
-			return "", fmt.Errorf("edit create %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+			return "", fmt.Errorf("edit create %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -191,19 +166,19 @@ func createEditFile(ctx context.Context, root *os.Root, target string, content [
 	}
 	f, err := root.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
-		return "", fmt.Errorf("edit create %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+		return "", fmt.Errorf("edit create %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 	}
 	if err := writeEditBounded(ctx, f, content); err != nil {
-		return "", editCleanupError(target, "create", err, cleanEditTemp(root, target, f, false))
+		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, f, false))
 	}
 	if err := f.Sync(); err != nil {
-		return "", editCleanupError(target, "create", err, cleanEditTemp(root, target, f, false))
+		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, f, false))
 	}
 	if err := f.Close(); err != nil {
-		return "", editCleanupError(target, "create", err, cleanEditTemp(root, target, f, true))
+		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, f, true))
 	}
 	if err := ctx.Err(); err != nil {
-		return "", editCleanupError(target, "create", err, cleanEditTemp(root, target, nil, true))
+		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, nil, true))
 	}
 	return "created " + target, nil
 }
@@ -217,9 +192,9 @@ func updateEditFile(ctx context.Context, root *os.Root, target, oldText, newText
 	count := strings.Count(text, oldText)
 	switch {
 	case count == 0:
-		return "", fmt.Errorf("edit %q: old text not found", sanitizeReadPath(target))
+		return "", fmt.Errorf("edit %q: old text not found", sanitizeToolPath(target))
 	case count > 1:
-		return "", fmt.Errorf("edit %q: old text occurs %d times; must occur exactly once", sanitizeReadPath(target), count)
+		return "", fmt.Errorf("edit %q: old text occurs %d times; must occur exactly once", sanitizeToolPath(target), count)
 	}
 	updated := []byte(strings.Replace(text, oldText, newText, 1))
 	if err := validateEditContent(target, "update", updated); err != nil {
@@ -234,37 +209,53 @@ func updateEditFile(ctx context.Context, root *os.Root, target, oldText, newText
 func readEditTarget(ctx context.Context, root *os.Root, target string) ([]byte, os.FileMode, os.FileInfo, error) {
 	fi, err := root.Lstat(target)
 	if err != nil {
-		return nil, 0, nil, fmt.Errorf("edit %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+		return nil, 0, nil, fmt.Errorf("edit %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil, 0, nil, fmt.Errorf("edit %q: not a regular file", sanitizeReadPath(target))
+		return nil, 0, nil, fmt.Errorf("edit %q: not a regular file", sanitizeToolPath(target))
 	}
-	content, err := readEditFile(ctx, root, target)
+	if err := ctx.Err(); err != nil {
+		return nil, 0, nil, fmt.Errorf("edit tool: %w", err)
+	}
+	content, err := readEditFile(ctx, root, target, fi)
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	mode := fi.Mode() & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky | os.ModePerm)
-	return content, mode, fi, nil
+	// Preserve standard permission bits only; strip setuid/setgid/sticky bits.
+	return content, fi.Mode().Perm(), fi, nil
 }
 
-func readEditFile(ctx context.Context, root *os.Root, target string) ([]byte, error) {
+func readEditFile(ctx context.Context, root *os.Root, target string, expected os.FileInfo) ([]byte, error) {
 	f, err := openReadOnlyNonBlocking(root, target)
 	if err != nil {
-		return nil, fmt.Errorf("edit %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+		return nil, fmt.Errorf("edit %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
+	}
+	openFI, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("edit %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, statErr))
+	}
+	if !openFI.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("edit %q: not a regular file", sanitizeToolPath(target))
+	}
+	if !os.SameFile(expected, openFI) {
+		_ = f.Close()
+		return nil, fmt.Errorf("edit %q: target changed since preflight", sanitizeToolPath(target))
 	}
 	content, readErr := readEditBounded(ctx, f)
 	closeErr := f.Close()
 	if readErr != nil || closeErr != nil {
-		return nil, editFileCloseError(target, readErr, closeErr)
+		return nil, editFileCloseError(root, target, readErr, closeErr)
 	}
 	if len(content) > maxEditBytes {
-		return nil, fmt.Errorf("edit %q: file exceeds %d bytes", sanitizeReadPath(target), maxEditBytes)
+		return nil, fmt.Errorf("edit %q: file exceeds %d bytes", sanitizeToolPath(target), maxEditBytes)
 	}
 	if !utf8.Valid(content) {
-		return nil, fmt.Errorf("edit %q: not valid UTF-8 text", sanitizeReadPath(target))
+		return nil, fmt.Errorf("edit %q: not valid UTF-8 text", sanitizeToolPath(target))
 	}
 	if isBinary(content) {
-		return nil, fmt.Errorf("edit %q: binary content", sanitizeReadPath(target))
+		return nil, fmt.Errorf("edit %q: binary content", sanitizeToolPath(target))
 	}
 	return content, nil
 }
@@ -307,91 +298,90 @@ func writeEditBounded(ctx context.Context, f *os.File, content []byte) error {
 
 func commitEditUpdate(ctx context.Context, root *os.Root, target string, content []byte, mode os.FileMode, fileID os.FileInfo) error {
 	if err := revalidateEditTarget(ctx, root, target, fileID); err != nil {
-		return err
+		return fmt.Errorf("edit update %q: %w", sanitizeToolPath(target), err)
 	}
 	dir := path.Dir(target)
-	base := path.Base(target)
 	for range 8 {
 		if err := ctx.Err(); err != nil {
-			return err
+			return fmt.Errorf("edit tool: %w", err)
 		}
-		name := path.Join(dir, fmt.Sprintf(".%s.tmp%x", base, rand.Uint64()))
+		name := path.Join(dir, fmt.Sprintf(".edit.tmp.%x", rand.Uint64()))
 		f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			if errors.Is(err, fs.ErrExist) {
 				continue
 			}
-			return fmt.Errorf("edit update %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+			return fmt.Errorf("edit update %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 		}
 		if err := writeEditBounded(ctx, f, content); err != nil {
-			return editCleanupError(target, "update", err, cleanEditTemp(root, name, f, false))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, false))
 		}
 		if err := f.Chmod(mode); err != nil {
-			return editCleanupError(target, "update", err, cleanEditTemp(root, name, f, false))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, false))
 		}
 		if err := f.Sync(); err != nil {
-			return editCleanupError(target, "update", err, cleanEditTemp(root, name, f, false))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, false))
 		}
 		if err := f.Close(); err != nil {
-			return editCleanupError(target, "update", err, cleanEditTemp(root, name, f, true))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, true))
 		}
 		if err := ctx.Err(); err != nil {
-			return editCleanupError(target, "update", err, cleanEditTemp(root, name, nil, true))
+			return editCleanupError(root, target, "update", fmt.Errorf("edit tool: %w", err), cleanEditTemp(root, name, nil, true))
 		}
 		if err := revalidateEditTarget(ctx, root, target, fileID); err != nil {
-			return editCleanupError(target, "update", err, cleanEditTemp(root, name, nil, true))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, true))
 		}
 		if err := root.Rename(name, target); err != nil {
-			return editCleanupError(target, "update", err, cleanEditTemp(root, name, nil, true))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, true))
 		}
 		return nil
 	}
-	return fmt.Errorf("edit update %q: could not create temporary file", sanitizeReadPath(target))
+	return fmt.Errorf("edit update %q: could not create temporary file", sanitizeToolPath(target))
 }
 
 func revalidateEditTarget(ctx context.Context, root *os.Root, target string, expected os.FileInfo) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("edit tool: %w", err)
 	}
 	fi, err := root.Lstat(target)
 	if err != nil {
-		return fmt.Errorf("edit %q: %w", sanitizeReadPath(target), sanitizeReadErr(err))
+		return sanitizeToolErr(root, target, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return fmt.Errorf("edit %q: not a regular file", sanitizeReadPath(target))
+		return errors.New("not a regular file")
 	}
 	if !os.SameFile(expected, fi) {
-		return fmt.Errorf("edit %q: target changed since preflight", sanitizeReadPath(target))
+		return errors.New("target changed since preflight")
 	}
 	return nil
 }
 
-func editFileCloseError(target string, readErr, closeErr error) error {
+func editFileCloseError(root *os.Root, target string, readErr, closeErr error) error {
 	var errs []error
 	if readErr != nil {
-		errs = append(errs, fmt.Errorf("read: %w", sanitizeReadErr(readErr)))
+		errs = append(errs, fmt.Errorf("read: %w", sanitizeToolErr(root, target, readErr)))
 	}
 	if closeErr != nil {
-		errs = append(errs, fmt.Errorf("close: %w", sanitizeReadErr(closeErr)))
+		errs = append(errs, fmt.Errorf("close: %w", sanitizeToolErr(root, target, closeErr)))
 	}
-	return fmt.Errorf("edit %q: %w", sanitizeReadPath(target), errors.Join(errs...))
+	return fmt.Errorf("edit %q: %w", sanitizeToolPath(target), errors.Join(errs...))
 }
 
 func cleanEditTemp(root *os.Root, name string, f *os.File, closed bool) error {
 	var errs []error
 	if f != nil && !closed {
 		if err := f.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close: %w", sanitizeReadErr(err)))
+			errs = append(errs, fmt.Errorf("close: %w", sanitizeToolErr(root, name, err)))
 		}
 	}
 	if err := root.Remove(name); err != nil {
-		errs = append(errs, fmt.Errorf("remove: %w", sanitizeReadErr(err)))
+		errs = append(errs, fmt.Errorf("remove: %w", sanitizeToolErr(root, name, err)))
 	}
 	return errors.Join(errs...)
 }
 
-func editCleanupError(target, op string, primary, cleanup error) error {
-	base := fmt.Errorf("edit %s %q: %w", op, sanitizeReadPath(target), sanitizeReadErr(primary))
+func editCleanupError(root *os.Root, target, op string, primary, cleanup error) error {
+	base := fmt.Errorf("edit %s %q: %w", op, sanitizeToolPath(target), sanitizeToolErr(root, target, primary))
 	if cleanup == nil {
 		return base
 	}
@@ -414,7 +404,7 @@ type rootGate struct {
 func (r *rootLockRegistry) acquire(ctx context.Context, root *os.Root) (func(), error) {
 	id, err := root.Stat(".")
 	if err != nil {
-		return nil, fmt.Errorf("edit: %w", sanitizeReadErr(err))
+		return nil, fmt.Errorf("edit: %w", sanitizeToolErr(root, ".", err))
 	}
 	r.mu.Lock()
 	var g *rootGate
@@ -440,7 +430,7 @@ func (r *rootLockRegistry) acquire(ctx context.Context, root *os.Root) (func(), 
 			r.removeGate(g)
 		}
 		r.mu.Unlock()
-		return nil, ctx.Err()
+		return nil, fmt.Errorf("edit tool: %w", ctx.Err())
 	}
 	return func() {
 		<-g.sema
