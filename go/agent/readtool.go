@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -29,6 +28,8 @@ const (
 	// maxReadBytes caps file content and total directory-name bytes read into
 	// memory. Reads are incremental and stop at this bound.
 	maxReadBytes = 1 << 20 // 1 MiB
+	// maxReadArgsBytes bounds raw encoded arguments before JSON decoding.
+	maxReadArgsBytes = 64 << 10 // 64 KiB
 )
 
 // ReadTool returns the confined read tool. It does not capture a root: each
@@ -88,19 +89,9 @@ func invokeReadTool(ctx context.Context, rc *RunContext, arguments string) (out 
 		return "", fmt.Errorf("read tool: %w", err)
 	}
 
-	var raw json.RawMessage
-	if err := json.Unmarshal([]byte(arguments), &raw); err != nil {
-		return "", fmt.Errorf("parse read tool arguments: %w", err)
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return "", errors.New("parse read tool arguments: arguments must be a JSON object")
-	}
 	var args readToolArgs
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&args); err != nil {
-		return "", fmt.Errorf("parse read tool arguments: %w", err)
+	if err := decodeToolArgs(readToolName, maxReadArgsBytes, arguments, &args); err != nil {
+		return "", err
 	}
 	if args.FilePath == "" {
 		return "", errors.New("read tool filePath is required")
@@ -126,7 +117,7 @@ func invokeReadTool(ctx context.Context, rc *RunContext, arguments string) (out 
 
 	li, err := rc.Root.Lstat(args.FilePath)
 	if err != nil {
-		return "", fmt.Errorf("read %q: %w", sanitizeReadPath(args.FilePath), sanitizeReadErr(err))
+		return "", fmt.Errorf("read %q: %w", sanitizeToolPath(args.FilePath), sanitizeToolErr(rc.Root, args.FilePath, err))
 	}
 	lm := li.Mode()
 	var f *os.File
@@ -137,37 +128,36 @@ func invokeReadTool(ctx context.Context, rc *RunContext, arguments string) (out 
 	default:
 		// Known non-regular target (FIFO, socket, device): reject before any
 		// blocking content open.
-		return "", fmt.Errorf("read %q: not a regular file", sanitizeReadPath(args.FilePath))
+		return "", fmt.Errorf("read %q: not a regular file", sanitizeToolPath(args.FilePath))
 	}
 	if err != nil {
-		return "", fmt.Errorf("read %q: %w", sanitizeReadPath(args.FilePath), sanitizeReadErr(err))
+		return "", fmt.Errorf("read %q: %w", sanitizeToolPath(args.FilePath), sanitizeToolErr(rc.Root, args.FilePath, err))
 	}
 	defer func() {
-		closeErr := sanitizeReadErr(f.Close())
-		if closeErr == nil {
-			return
+		closeErr := sanitizeToolErr(rc.Root, args.FilePath, f.Close())
+		if closeErr != nil {
+			closeErr = fmt.Errorf("read %q: %w", sanitizeToolPath(args.FilePath), closeErr)
+			if err != nil {
+				err = errors.Join(err, closeErr)
+				return
+			}
+			// Close failure is the only failure: drop any successful result.
+			out = ""
+			err = closeErr
 		}
-		closeErr = fmt.Errorf("read %q: %w", sanitizeReadPath(args.FilePath), closeErr)
-		if err != nil {
-			err = errors.Join(err, closeErr)
-			return
-		}
-		// Close failure is the only failure: drop any successful result.
-		out = ""
-		err = closeErr
 	}()
 	fi, err := f.Stat()
 	if err != nil {
-		return "", fmt.Errorf("read %q: %w", sanitizeReadPath(args.FilePath), sanitizeReadErr(err))
+		return "", fmt.Errorf("read %q: %w", sanitizeToolPath(args.FilePath), sanitizeToolErr(rc.Root, args.FilePath, err))
 	}
 	// Re-check the resolved type after opening (e.g. a symlink to a FIFO).
 	if !fi.IsDir() && !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("read %q: not a regular file", sanitizeReadPath(args.FilePath))
+		return "", fmt.Errorf("read %q: not a regular file", sanitizeToolPath(args.FilePath))
 	}
 	if fi.IsDir() {
 		entries, err := readDirBounded(ctx, f)
 		if err != nil {
-			return "", readError("read %q", sanitizeReadPath(args.FilePath), err)
+			return "", readError(rc.Root, args.FilePath, err)
 		}
 		if err := ctx.Err(); err != nil {
 			return "", fmt.Errorf("read tool: %w", err)
@@ -177,17 +167,17 @@ func invokeReadTool(ctx context.Context, rc *RunContext, arguments string) (out 
 
 	content, err := readBounded(ctx, f)
 	if err != nil {
-		return "", readError("read %q", sanitizeReadPath(args.FilePath), err)
+		return "", readError(rc.Root, args.FilePath, err)
 	}
 	// trimToRuneBoundary drops a partial multibyte rune read across the byte cap
 	// so a valid file is not misreported as invalid UTF-8, while preserving any
 	// genuinely invalid bytes for the validation below.
 	content = trimToRuneBoundary(content, maxReadBytes)
 	if !utf8.Valid(content) {
-		return "", fmt.Errorf("read %q: not valid UTF-8 text", sanitizeReadPath(args.FilePath))
+		return "", fmt.Errorf("read %q: not valid UTF-8 text", sanitizeToolPath(args.FilePath))
 	}
 	if isBinary(content) {
-		return "", fmt.Errorf("read %q: binary content", sanitizeReadPath(args.FilePath))
+		return "", fmt.Errorf("read %q: binary content", sanitizeToolPath(args.FilePath))
 	}
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("read tool: %w", err)
@@ -197,11 +187,11 @@ func invokeReadTool(ctx context.Context, rc *RunContext, arguments string) (out 
 
 // readError wraps an error from a bounded read, keeping cancellation errors
 // distinct from path errors and never leaking host paths.
-func readError(format, path string, err error) error {
+func readError(root *os.Root, target string, err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("read tool: %w", err)
 	}
-	return fmt.Errorf(format+": %w", path, sanitizeReadErr(err))
+	return fmt.Errorf("read %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 }
 
 // readBounded reads up to maxReadBytes+utf8.UTFMax from f in bounded chunks,
@@ -322,34 +312,4 @@ func renderFileLines(content []byte, offset, limit int) string {
 		rendered = append(rendered, fmt.Sprintf("%d: %s", start+i+1, lines[start+i]))
 	}
 	return strings.Join(rendered, "\n")
-}
-
-// isBinary reports whether content contains binary control bytes: NUL, DEL, or
-// a C0 control character other than the ordinary text controls tab, LF, and CR.
-func isBinary(content []byte) bool {
-	for _, b := range content {
-		if b == 0 || b == 0x7f || (b < 0x20 && b != '\t' && b != '\n' && b != '\r') {
-			return true
-		}
-	}
-	return false
-}
-
-// sanitizeReadPath returns a host-path-safe form of p for error messages so a
-// failure never leaks the caller's absolute filesystem layout.
-func sanitizeReadPath(p string) string {
-	if filepath.IsAbs(p) || strings.HasPrefix(p, "..") {
-		return filepath.Base(p)
-	}
-	return p
-}
-
-// sanitizeReadErr redacts any host-absolute path carried by a *os.PathError
-// returned from an *os.Root operation.
-func sanitizeReadErr(err error) error {
-	var pe *os.PathError
-	if errors.As(err, &pe) {
-		return &os.PathError{Op: pe.Op, Path: sanitizeReadPath(pe.Path), Err: pe.Err}
-	}
-	return err
 }

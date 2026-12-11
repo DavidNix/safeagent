@@ -24,7 +24,8 @@ type Agent struct {
 	// Root confines built-in file tools to a caller-owned *os.Root. It is
 	// snapshotted into each run's RunContext and never closed by SafeAgent;
 	// callers open it with os.OpenRoot and close it after all runs. Setting
-	// Root grants no tools automatically; register ReadTool explicitly.
+	// Root grants no tools automatically; register built-in file tools
+	// explicitly.
 	Root *os.Root
 	// ContextWindow overrides the model's discovered context window in tokens.
 	// Zero discovers the limit from the model when it supports ContextWindowModel;

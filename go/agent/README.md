@@ -218,9 +218,11 @@ text without binary control bytes is accepted.
 UTF-8 text for a regular file (`1: ...`) or a sorted directory listing
 (directories suffixed with `/`). `offset` (1-based) and `limit` (default 2,000,
 maximum 10,000) page long files and listings. Reads are bounded: file content
-and directory listing names are each capped at 1 MiB and read incrementally,
-at most 10,000 lines or entries are returned, and context cancellation is
-honored during reads.
+and directory listing names are each capped at the first 1 MiB read from byte 0
+(or the first 10,000 directory entries collected before sorting), at most
+10,000 lines or entries are returned, and context cancellation is honored
+during reads. Requesting an `offset` beyond the 1 MiB prefix returns empty
+output.
 
 `os.Root` defines the confinement: production target operations use only
 `*os.Root` methods — never subprocesses, package-level target-path filesystem

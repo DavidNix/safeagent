@@ -141,14 +141,29 @@ func TestReadTool(t *testing.T) {
 		require.NotContains(t, err.Error(), outside)
 	})
 
+	t.Run("redacts relative root path and preserves in-root subpath on errors", func(t *testing.T) {
+		cwd, err := os.Getwd()
+		require.NoError(t, err)
+		base := t.TempDir()
+		secretDir := filepath.Join(base, "secret-root")
+		require.NoError(t, os.MkdirAll(filepath.Join(secretDir, "sub"), 0o700))
+		rel, err := filepath.Rel(cwd, secretDir)
+		require.NoError(t, err)
+		root := openTestRoot(t, rel)
+
+		_, err = invoke(t, root, `{"filePath":"sub/missing.txt"}`)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "secret-root")
+		require.Contains(t, err.Error(), "sub/missing.txt")
+	})
+
 	t.Run("rejects binary content", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "bin.dat"), []byte{0x00, 0xff, 0xfe, 0x01}, 0o600))
 		root := openTestRoot(t, dir)
 
 		_, err := invoke(t, root, `{"filePath":"bin.dat"}`)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "UTF-8")
+		require.EqualError(t, err, `read "bin.dat": not valid UTF-8 text`)
 	})
 
 	t.Run("rejects unknown argument fields", func(t *testing.T) {
@@ -180,7 +195,7 @@ func TestReadTool(t *testing.T) {
 		cancel()
 
 		_, err := agent.ReadTool().OnInvoke(ctx, &agent.RunContext{Root: root}, `{"filePath":"a.txt"}`)
-		require.Error(t, err)
+		require.ErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("rejects a closed root", func(t *testing.T) {
@@ -190,7 +205,7 @@ func TestReadTool(t *testing.T) {
 		require.NoError(t, root.Close())
 
 		_, err := invoke(t, root, `{"filePath":"a.txt"}`)
-		require.Error(t, err)
+		require.ErrorIs(t, err, os.ErrClosed)
 	})
 
 	t.Run("rejects a limit above the maximum", func(t *testing.T) {
@@ -258,8 +273,7 @@ func TestReadTool(t *testing.T) {
 		root := openTestRoot(t, dir)
 
 		_, err := invoke(t, root, `{"filePath":"bin.txt"}`)
-		require.Error(t, err)
-		require.ErrorContains(t, err, "binary")
+		require.EqualError(t, err, `read "bin.txt": binary content`)
 	})
 
 	t.Run("rejects a fifo without a writer", func(t *testing.T) {
@@ -268,8 +282,7 @@ func TestReadTool(t *testing.T) {
 		root := openTestRoot(t, dir)
 
 		_, err := invoke(t, root, `{"filePath":"pipe"}`)
-		require.Error(t, err)
-		require.ErrorContains(t, err, "not a regular file")
+		require.EqualError(t, err, `read "pipe": not a regular file`)
 	})
 
 	t.Run("renders an empty file as empty", func(t *testing.T) {
@@ -394,6 +407,14 @@ func TestReadTool(t *testing.T) {
 				require.EqualError(t, err, tt.err)
 			})
 		}
+	})
+
+	t.Run("rejects oversized raw arguments", func(t *testing.T) {
+		root := openTestRoot(t, t.TempDir())
+		oversized := `{"filePath":"` + strings.Repeat("a", (64<<10)+1) + `"}`
+
+		_, err := invoke(t, root, oversized)
+		require.EqualError(t, err, "read tool arguments exceed 65536 bytes")
 	})
 
 	t.Run("requires an active run context root", func(t *testing.T) {
