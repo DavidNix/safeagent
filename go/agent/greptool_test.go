@@ -56,6 +56,20 @@ func TestGrepTool(t *testing.T) {
 		require.Equal(t, "a.txt:1: needle one\nb.txt:1: needle two\nsub/c.txt:1: needle three", out)
 	})
 
+	t.Run("quotes paths that would forge additional matches", func(t *testing.T) {
+		if os.PathSeparator == '\\' {
+			t.Skip("Windows forbids control characters and quotes in file names")
+		}
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "fake\nnext.txt"), "needle")
+		writeTestFile(t, filepath.Join(dir, `"fake\nnext.txt"`), "needle")
+		root := openTestRoot(t, dir)
+
+		out, err := invoke(t, root, `{"pattern":"needle"}`)
+		require.NoError(t, err)
+		require.Equal(t, `"\"fake\\nnext.txt\"":1: needle`+"\n"+`"fake\nnext.txt":1: needle`, out)
+	})
+
 	t.Run("matches a pattern within a file line and multiple lines", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, "a.txt"), "alpha beta\ngamma\nbeta delta")

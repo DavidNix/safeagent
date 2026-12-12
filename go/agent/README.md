@@ -231,7 +231,9 @@ output.
 (default `.`) for a Go regular expression in `pattern` (capped at 4 KiB and
 4,096 compiled instructions), optionally filtered by an `include` glob. Output
 is `path:line: preview`, ordered by path then line, capped at 100 matches with
-each preview truncated to 2,000 runes without splitting UTF-8. Searches walk
+each preview truncated to 2,000 runes without splitting UTF-8. Paths containing
+nonprinting characters or beginning with a double quote use Go string quoting.
+Searches walk
 `*os.Root` incrementally with bounded directory batches (up to 10,000 entries
 per directory) and per-file/total byte caps (8 MiB per file, 64 MiB per search),
 streaming each logical line in full with bounded memory; symlinked directories

@@ -124,7 +124,7 @@ func invokeGrepTool(ctx context.Context, rc *RunContext, arguments string) (stri
 	}
 	out := make([]string, len(matches))
 	for i, m := range matches {
-		out[i] = fmt.Sprintf("%s:%d: %s", m.path, m.line, m.preview)
+		out[i] = fmt.Sprintf("%s:%d: %s", formatToolPath(m.path), m.line, m.preview)
 	}
 	return strings.Join(out, "\n"), nil
 }
