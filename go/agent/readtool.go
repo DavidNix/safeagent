@@ -278,6 +278,9 @@ func readDirBounded(ctx context.Context, f *os.File) ([]string, error) {
 			nameBytes += len(name)
 			entries = append(entries, name)
 		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
 	}
 	slices.Sort(entries)
 	return entries, nil
