@@ -199,7 +199,7 @@ func createEditFile(ctx context.Context, root *os.Root, target string, content [
 	if err := checkEditOutput(root, target, outputID); err != nil {
 		return "", fmt.Errorf("edit create %q: %w", sanitizeToolPath(target), err)
 	}
-	return "created " + target, nil
+	return "created " + formatToolPath(target), nil
 }
 
 func updateEditFile(ctx context.Context, root *os.Root, target, oldText, newText string) (string, error) {
@@ -227,7 +227,7 @@ func updateEditFile(ctx context.Context, root *os.Root, target, oldText, newText
 	if err := commitEditUpdate(ctx, root, target, existing, updated, fileID); err != nil {
 		return "", err
 	}
-	return "updated " + target, nil
+	return "updated " + formatToolPath(target), nil
 }
 
 func readEditTarget(ctx context.Context, root *os.Root, target string) ([]byte, os.FileInfo, error) {

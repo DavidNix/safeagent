@@ -173,6 +173,20 @@ func TestEditTool(t *testing.T) {
 		require.Equal(t, "world", string(got))
 	})
 
+	t.Run("quotes paths that would forge additional edit results", func(t *testing.T) {
+		if os.PathSeparator == '\\' {
+			t.Skip("Windows forbids control characters in file names")
+		}
+		root := openTestRoot(t, t.TempDir())
+		out, err := invoke(t, root, `{"filePath":"a\nupdated b","new":"hello"}`)
+		require.NoError(t, err)
+		require.Equal(t, `created "a\nupdated b"`, out)
+
+		out, err = invoke(t, root, `{"filePath":"a\nupdated b","old":"hello","new":"done"}`)
+		require.NoError(t, err)
+		require.Equal(t, `updated "a\nupdated b"`, out)
+	})
+
 	t.Run("updates a file with a 250-byte basename without ENAMETOOLONG", func(t *testing.T) {
 		dir := t.TempDir()
 		longName := strings.Repeat("n", 250)
