@@ -78,10 +78,12 @@ func invokeEditTool(ctx context.Context, rc *RunContext, arguments string) (stri
 		return "", fmt.Errorf("edit %q: %w", sanitizeToolPath(args.FilePath.Value), err)
 	}
 
-	if !args.Old.Set {
-		if err := validateEditContent(args.FilePath.Value, "create", []byte(args.New.Value)); err != nil {
-			return "", err
-		}
+	op := "create"
+	if args.Old.Set {
+		op = "update"
+	}
+	if err := validateEditContent(args.FilePath.Value, op, []byte(args.New.Value)); err != nil {
+		return "", err
 	}
 
 	unlock, err := editLocks.acquire(ctx, rc.Root)
@@ -219,6 +221,9 @@ func updateEditFile(ctx context.Context, root *os.Root, target, oldText, newText
 	start := strings.Index(text, oldText)
 	if strings.Contains(text[start+1:], oldText) {
 		return "", fmt.Errorf("edit %q: old text has overlapping matches; must occur exactly once", sanitizeToolPath(target))
+	}
+	if len(text)-len(oldText)+len(newText) > maxEditBytes {
+		return "", fmt.Errorf("edit update %q: content exceeds %d bytes", sanitizeToolPath(target), maxEditBytes)
 	}
 	updated := []byte(text[:start] + newText + text[start+len(oldText):])
 	if err := validateEditContent(target, "update", updated); err != nil {

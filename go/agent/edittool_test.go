@@ -447,6 +447,24 @@ func TestEditTool(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("rejects oversized or binary update content before touching target", func(t *testing.T) {
+		root := openTestRoot(t, t.TempDir())
+
+		_, err := invoke(t, root, marshalEditArgs(t, map[string]any{
+			"filePath": "missing.txt",
+			"old":      "a",
+			"new":      strings.Repeat("c", (1<<20)+1),
+		}))
+		require.EqualError(t, err, `edit update "missing.txt": content exceeds 1048576 bytes`)
+
+		_, err = invoke(t, root, marshalEditArgs(t, map[string]any{
+			"filePath": "missing.txt",
+			"old":      "a",
+			"new":      "bad\x00text",
+		}))
+		require.EqualError(t, err, `edit update "missing.txt": binary content`)
+	})
+
 	t.Run("enforces 1 MiB cap on existing, created, and updated files", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, "oversized.txt"), strings.Repeat("a", (1<<20)+1))
