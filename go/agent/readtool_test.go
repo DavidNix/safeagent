@@ -311,6 +311,14 @@ func TestReadTool(t *testing.T) {
 		require.Empty(t, out)
 	})
 
+	t.Run("preserves a single blank line", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "blank"), "\n")
+		out, err := invoke(t, openTestRoot(t, dir), `{"filePath":"blank"}`)
+		require.NoError(t, err)
+		require.Equal(t, "1: ", out)
+	})
+
 	t.Run("does not emit a phantom line for a trailing newline", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, "a.txt"), "line one\n")

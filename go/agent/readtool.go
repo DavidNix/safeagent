@@ -295,19 +295,20 @@ func joinWindow(items []string, offset, limit int) string {
 // 1-based offset and limit with overflow-safe bounds. A single trailing newline
 // does not produce a phantom final line, and empty content renders as nothing.
 func renderFileLines(content []byte, offset, limit int) string {
-	s := string(content)
-	if n := len(s); n > 0 && s[n-1] == '\n' {
-		s = s[:n-1]
-	}
-	if s == "" {
+	if len(content) == 0 {
 		return ""
 	}
-	lines := strings.Split(s, "\n")
-	start := min(max(offset-1, 0), len(lines))
-	count := min(len(lines)-start, limit)
-	rendered := make([]string, 0, count)
-	for i := range count {
-		rendered = append(rendered, fmt.Sprintf("%d: %s", start+i+1, lines[start+i]))
+	var rendered []string
+	lineNumber := 0
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(content), "\n"), "\n") {
+		lineNumber++
+		if lineNumber < offset {
+			continue
+		}
+		rendered = append(rendered, fmt.Sprintf("%d: %s", lineNumber, line))
+		if len(rendered) == limit {
+			break
+		}
 	}
 	return strings.Join(rendered, "\n")
 }
