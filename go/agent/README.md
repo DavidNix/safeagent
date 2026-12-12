@@ -230,8 +230,8 @@ output.
 `GrepTool` ("grep") searches eligible text files under a root-relative `path`
 (default `.`) for a Go regular expression in `pattern` (capped at 4 KiB and
 4,096 compiled instructions), optionally filtered by an `include` glob
-(up to 1 KiB, matched against each file's base name). Output
-is `path:line: preview`, ordered by path then line, capped at 100 matches with
+(up to 1 KiB, matched against each file's base name). Output is
+`path:line: preview`, ordered by path then line, capped at 100 matches with
 each preview truncated to 2,000 runes without splitting UTF-8. Paths containing
 nonprinting characters or beginning with a double quote use Go string quoting.
 Searches walk `*os.Root` incrementally to a depth of 128 below the requested
@@ -239,6 +239,11 @@ directory. The walk allows 10,000 entries per directory and 100,000 entries
 overall, including excluded paths. It streams each logical line with bounded
 memory (8 MiB per file, 64 MiB per search). Symlinked directories (including
 a directly requested one) are skipped.
+
+The search stops at 100 matches. Encountering binary content or invalid UTF-8
+before that point fails the entire search and discards earlier matches. In a
+mixed directory, narrow `path` or use an `include` glob such as `*.go` to
+avoid binary files like `.git/index`.
 
 `os.Root` defines the confinement: production target operations use only
 `*os.Root` methods — never subprocesses, package-level target-path filesystem

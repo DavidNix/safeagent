@@ -65,15 +65,16 @@ const (
 // Searches are native Go: they walk *os.Root incrementally with bounded
 // directory batches, pattern complexity limits, and per-file/total byte caps,
 // honoring context cancellation throughout. No ignore files are loaded: hidden,
-// .env, and .git paths are eligible. Files must be regular UTF-8 text without
-// binary control bytes; non-regular targets and symlinks that escape the root
-// fail, symlinked directories (including a directly requested one) are not
-// followed, and errors never leak host filesystem paths.
+// .env, and .git paths are eligible. Encountering invalid UTF-8 or binary
+// control bytes aborts the search. Non-regular files are skipped during a
+// walk and rejected as direct targets. Symlinked directories are skipped
+// even as direct targets. Errors never leak host filesystem paths.
 func GrepTool() Tool {
 	return Tool{
 		Name: grepToolName,
 		Description: "Searches UTF-8 text files under the agent's root for a Go regular expression. " +
 			"pattern is required; path (default \".\") is a root-relative file or directory; include is an optional glob matched against file base names. " +
+			"Binary content aborts the search. Use include (e.g. *.go) to narrow mixed directories. " +
 			"Output is \"path:line: preview\", capped at 100 matches.",
 		Parameters: json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"}},"required":["pattern"],"additionalProperties":false}`),
 		rooted:     true,
