@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/DavidNix/safeagent/go/agent"
 	"github.com/stretchr/testify/require"
@@ -603,28 +604,41 @@ func TestEditTool(t *testing.T) {
 	})
 
 	t.Run("honors context cancellation while waiting on the root gate", func(t *testing.T) {
-		dir := t.TempDir()
-		root := openTestRoot(t, dir)
+		synctest.Test(t, func(t *testing.T) {
+			dir := t.TempDir()
+			root := openTestRoot(t, dir)
 
-		holderCtx := &editGateHoldCtx{
-			Context: t.Context(),
-			dir:     dir,
-			held:    make(chan struct{}),
-			release: make(chan struct{}),
-		}
-		g, _ := errgroup.WithContext(t.Context())
-		g.Go(func() error {
-			_, err := agent.EditTool().OnInvoke(holderCtx, &agent.RunContext{Root: root}, `{"filePath":"hold.txt","new":"held"}`)
-			return err
+			holderCtx := &editGateHoldCtx{
+				Context: t.Context(),
+				dir:     dir,
+				held:    make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			g, _ := errgroup.WithContext(t.Context())
+			g.Go(func() error {
+				_, err := agent.EditTool().OnInvoke(holderCtx, &agent.RunContext{Root: root}, `{"filePath":"hold.txt","new":"held"}`)
+				return err
+			})
+			<-holderCtx.held
+
+			waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+			defer cancelWaiter()
+			done := make(chan error, 1)
+			go func() {
+				_, err := agent.EditTool().OnInvoke(waiterCtx, &agent.RunContext{Root: root}, `{"filePath":"other.txt","new":"x"}`)
+				done <- err
+			}()
+			synctest.Wait()
+			blocked := len(done) == 0
+			cancelWaiter()
+			synctest.Wait()
+			cancelled := len(done) == 1
+			close(holderCtx.release)
+			require.NoError(t, g.Wait())
+			require.True(t, blocked, "edit must be waiting for the root gate before cancellation")
+			require.True(t, cancelled, "cancelled edit must return while the gate is still held")
+			require.ErrorIs(t, <-done, context.Canceled)
 		})
-		<-holderCtx.held
-
-		waiterCtx, cancelWaiter := context.WithCancel(t.Context())
-		cancelWaiter()
-		_, err := agent.EditTool().OnInvoke(waiterCtx, &agent.RunContext{Root: root}, `{"filePath":"other.txt","new":"x"}`)
-		close(holderCtx.release)
-		require.NoError(t, g.Wait())
-		require.ErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("serializes concurrent edits across distinct roots for same directory", func(t *testing.T) {
