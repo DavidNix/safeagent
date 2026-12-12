@@ -255,30 +255,28 @@ func trimToRuneBoundary(buf []byte, limit int) []byte {
 func readDirBounded(ctx context.Context, f *os.File) ([]string, error) {
 	entries := make([]string, 0, min(maxReadEntries, 256))
 	nameBytes := 0
-	for {
+	for len(entries) < maxReadEntries && nameBytes < maxReadBytes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if len(entries) >= maxReadEntries || nameBytes >= maxReadBytes {
+		batch, err := f.ReadDir(min(256, maxReadEntries-len(entries)))
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if len(batch) == 0 {
 			break
 		}
-		batch, err := f.ReadDir(256)
 		for _, e := range batch {
 			name := e.Name()
 			if e.IsDir() {
 				name += "/"
 			}
+			if len(name) > maxReadBytes-nameBytes {
+				slices.Sort(entries)
+				return entries, nil
+			}
 			nameBytes += len(name)
 			entries = append(entries, name)
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, err
-		}
-		if len(batch) == 0 {
-			break
 		}
 	}
 	slices.Sort(entries)

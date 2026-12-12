@@ -257,7 +257,7 @@ func TestReadTool(t *testing.T) {
 
 	t.Run("bounds an oversized directory listing", func(t *testing.T) {
 		dir := t.TempDir()
-		for i := range 2500 {
+		for i := range 10001 {
 			writeTestFile(t, filepath.Join(dir, fmt.Sprintf("f%04d.txt", i)), "")
 		}
 		root := openTestRoot(t, dir)
@@ -265,6 +265,22 @@ func TestReadTool(t *testing.T) {
 		out, err := invoke(t, root, `{"filePath":"."}`)
 		require.NoError(t, err)
 		require.Equal(t, 2000, strings.Count(out, "\n")+1)
+
+		out, err = invoke(t, root, `{"filePath":".","offset":10001}`)
+		require.NoError(t, err)
+		require.Empty(t, out)
+	})
+
+	t.Run("caps directory name bytes within a batch", func(t *testing.T) {
+		dir := t.TempDir()
+		const size = 250
+		const count = (1 << 20) / size
+		for i := range count + 1 {
+			writeTestFile(t, filepath.Join(dir, fmt.Sprintf("%0250d", i)), "")
+		}
+		out, err := invoke(t, openTestRoot(t, dir), `{"filePath":".","limit":10000}`)
+		require.NoError(t, err)
+		require.Equal(t, count, strings.Count(out, "\n")+1)
 	})
 
 	t.Run("rejects a valid-UTF-8 binary file", func(t *testing.T) {
