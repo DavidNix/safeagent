@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/DavidNix/safeagent/go/agent"
@@ -405,30 +406,16 @@ func TestReadTool(t *testing.T) {
 
 	t.Run("cancellation aborts a read in progress", func(t *testing.T) {
 		dir := t.TempDir()
-		writeTestFile(t, filepath.Join(dir, "big.txt"), strings.Repeat("x", 8<<20))
+		writeTestFile(t, filepath.Join(dir, "big.txt"), strings.Repeat("x", 256<<10))
 		root := openTestRoot(t, dir)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-
-		type result struct {
-			out string
-			err error
-		}
-		done := make(chan result, 1)
-		started := make(chan struct{})
-		go func() {
-			close(started)
-			out, err := agent.ReadTool().OnInvoke(ctx, &agent.RunContext{Root: root}, `{"filePath":"big.txt"}`)
-			done <- result{out: out, err: err}
-		}()
-		<-started
-		cancel()
-		res := <-done
-
-		require.Error(t, res.err)
-		require.ErrorIs(t, res.err, context.Canceled)
-		require.Empty(t, res.out)
+		// Let validation and the first chunk complete before cancellation.
+		inProgress := &cancelReadContext{Context: ctx, cancel: cancel}
+		out, err := agent.ReadTool().OnInvoke(inProgress, &agent.RunContext{Root: root}, `{"filePath":"big.txt"}`)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, out)
 	})
 
 	t.Run("rejects malformed arguments", func(t *testing.T) {
@@ -537,6 +524,19 @@ func TestReadTool(t *testing.T) {
 		}
 		require.True(t, usedRead, "expected model to invoke the read tool")
 	})
+}
+
+type cancelReadContext struct {
+	context.Context
+	cancel context.CancelFunc
+	checks atomic.Int32
+}
+
+func (ctx *cancelReadContext) Err() error {
+	if ctx.checks.Add(1) == 3 {
+		ctx.cancel()
+	}
+	return ctx.Context.Err()
 }
 
 // openTestRoot opens an os.Root over dir and registers a cleanup that closes it.
