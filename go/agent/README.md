@@ -178,6 +178,58 @@ weather := agent.Tool{
 The `RunContext` passed to `OnInvoke` exposes the `Runner.Context` value and
 the run's accumulated `Usage`.
 
+### Confined file access
+
+The built-in `ReadTool` operates only through the caller-owned `*os.Root` set on
+an agent, so an agent can never touch paths outside the directory it is granted.
+The root is snapshotted into each run and is never captured by a tool at
+construction:
+
+```go
+root, err := os.OpenRoot("/path/to/workspace") // caller owns root
+if err != nil {
+	return err
+}
+defer root.Close() // SafeAgent never closes it
+
+assistant := &agent.Agent{
+	Name:  "Assistant",
+	Model: model,
+	Root:  root,
+	Tools: []agent.Tool{
+		agent.ReadTool(),
+	},
+}
+```
+
+Setting a root grants no tool automatically, and registering a rooted tool
+grants no root: both are explicit, and an agent that registers a rooted tool
+without a root fails validation. Each tool uses the run's snapshotted root —
+never a path captured at construction.
+
+**Root-only policy.** There is no secret or Git filtering: `.env`, `.git`, and
+every other eligible in-root path are readable text. Paths are confined to the
+root: `..` traversal, absolute paths, and symlinks that escape the root fail,
+and errors never leak host filesystem paths. In-root symlink parents are
+allowed. Non-regular targets such as FIFOs are rejected, and only regular UTF-8
+text without binary control bytes is accepted.
+
+`ReadTool` ("read") takes a root-relative `filePath` and returns line-numbered
+UTF-8 text for a regular file (`1: ...`) or a sorted directory listing
+(directories suffixed with `/`). Names containing nonprinting characters or
+beginning with a double quote use Go string quoting. Argument keys must
+match the schema exactly and appear at most once. `offset` (1-based) and
+`limit` (default 2,000, maximum 10,000) page long files and listings. File content
+and directory listing names are each capped at the first 1 MiB read from byte 0
+(or the first 10,000 directory entries collected before sorting), at most
+10,000 lines or entries are returned, and context cancellation is honored
+during reads. Requesting an `offset` beyond the 1 MiB prefix returns empty
+output.
+
+`os.Root` defines the confinement: production target operations use only
+`*os.Root` methods — never subprocesses, package-level target-path filesystem
+helpers, or unrestricted directory walking.
+
 ### Tool errors and timeouts
 
 By default a failed `OnInvoke` does **not** abort the run: the error becomes
@@ -255,6 +307,10 @@ for range maxRounds {
   level but not depth-bounded. There is no framework recursion-depth cap; use
   `Runner.Context` (or a caller context) or keep the graph acyclic to bound
   it. No depth API is provided.
+- **Roots are not inherited by children.** `Agent.AsTool` snapshots each child
+  agent's own `Root` into its run; a child's rooted tools confine to the child
+  root, never the parent's. Configure a root on a child agent explicitly if it
+  needs file access.
 
 ## Guardrails
 

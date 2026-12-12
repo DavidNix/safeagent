@@ -1,6 +1,9 @@
 package agent
 
-import "sync"
+import (
+	"os"
+	"sync"
+)
 
 // RunContext carries the caller-provided context value and accumulated model
 // usage through a single agent run. It is passed to tools and guardrails, and
@@ -8,6 +11,10 @@ import "sync"
 type RunContext struct {
 	// Context is the value supplied via Runner.Context.
 	Context any
+
+	// Root is the caller-owned *os.Root snapshot for this run, used by rooted
+	// built-in tools such as ReadTool. It is never closed by SafeAgent.
+	Root *os.Root
 
 	tracer Tracer
 

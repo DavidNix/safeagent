@@ -74,6 +74,7 @@ func (r *Runner) runItems(ctx context.Context, tracer Tracer, agent *Agent, inpu
 	}
 	rc := &RunContext{
 		Context:             r.Context,
+		Root:                agent.Root,
 		tracer:              tracer,
 		CompactionThreshold: r.CompactionThreshold,
 	}

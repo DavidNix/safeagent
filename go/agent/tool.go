@@ -43,6 +43,10 @@ type Tool struct {
 	// OnInvoke fails. Nil uses a default message that asks the model to try
 	// again.
 	OnInvokeError func(ctx context.Context, rc *RunContext, err error) string
+
+	// rooted marks built-in tools that require the run's snapshotted Root.
+	// Validation rejects an agent that registers such a tool without Agent.Root.
+	rooted bool
 }
 
 var emptyObjectSchema = json.RawMessage(`{"type":"object","properties":{}}`)

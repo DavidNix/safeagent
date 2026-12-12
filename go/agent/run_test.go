@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1962,6 +1963,72 @@ func TestRunner_Run(t *testing.T) {
 
 		runE2EAgent(t, ctx, "Local E2E", client, "SAFEAGENT_LOCAL_E2E")
 	})
+
+	t.Run("read tool uses the agent root snapshot", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "a.txt"), "hello")
+		root := openTestRoot(t, dir)
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "read", Arguments: `{"filePath":"a.txt"}`}}},
+			{Output: []agent.Item{agent.AssistantMessage("done")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Model: model, Root: root, Tools: []agent.Tool{agent.ReadTool()}}
+
+		result, err := agent.Run(t.Context(), ag, "read a.txt")
+
+		require.NoError(t, err)
+		require.Equal(t, "done", result.FinalOutput)
+		require.Contains(t, model.requests[1].Input, agent.Item(agent.ToolOutput{CallID: "call_1", Name: "read", Output: "1: hello"}))
+	})
+
+	t.Run("read tool without a root fails validation", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("unused")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Model: model, Tools: []agent.Tool{agent.ReadTool()}}
+
+		_, err := agent.Run(t.Context(), ag, "Hi")
+
+		require.EqualError(t, err, `agent "assistant" tool "read" requires a Root`)
+		var userErr *agent.UserError
+		require.ErrorAs(t, err, &userErr)
+	})
+
+	t.Run("setting a root grants no tool automatically", func(t *testing.T) {
+		root := openTestRoot(t, t.TempDir())
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("done")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Model: model, Root: root}
+
+		result, err := agent.Run(t.Context(), ag, "Hi")
+
+		require.NoError(t, err)
+		require.Equal(t, "done", result.FinalOutput)
+		require.Empty(t, model.requests[0].Tools)
+	})
+
+	t.Run("root is snapshotted into the run context", func(t *testing.T) {
+		root := openTestRoot(t, t.TempDir())
+		var gotRoot *os.Root
+		observe := agent.Tool{
+			Name: "observe_root",
+			OnInvoke: func(_ context.Context, rc *agent.RunContext, _ string) (string, error) {
+				gotRoot = rc.Root
+				return "ok", nil
+			},
+		}
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "observe_root", Arguments: "{}"}}},
+			{Output: []agent.Item{agent.AssistantMessage("done")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Model: model, Root: root, Tools: []agent.Tool{observe}}
+
+		_, err := agent.Run(t.Context(), ag, "go")
+
+		require.NoError(t, err)
+		require.Same(t, root, gotRoot)
+	})
 }
 
 const (
@@ -2226,6 +2293,65 @@ func TestAgent_AsTool(t *testing.T) {
 		require.Len(t, innerModel.requests, 1)
 		require.Equal(t, []agent.Item{agent.UserMessage("child input")}, innerModel.requests[0].Input)
 		require.Equal(t, 128, innerModel.rawRequests[0].ReasoningTokenBudget)
+	})
+
+	t.Run("child uses its own root, not the parent's", func(t *testing.T) {
+		childDir := t.TempDir()
+		writeTestFile(t, filepath.Join(childDir, "child.txt"), "child data")
+		childRoot := openTestRoot(t, childDir)
+		parentDir := t.TempDir()
+		writeTestFile(t, filepath.Join(parentDir, "parent.txt"), "parent data")
+		parentRoot := openTestRoot(t, parentDir)
+
+		innerModel := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.ToolCall{ID: "c1", Name: "read", Arguments: `{"filePath":"child.txt"}`}}},
+			{Output: []agent.Item{agent.AssistantMessage("child done")}},
+		}}
+		inner := &agent.Agent{Name: "Child", Model: innerModel, Root: childRoot, Tools: []agent.Tool{agent.ReadTool()}}
+
+		outerModel := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "Child", Arguments: `{"input":"read child.txt"}`}}},
+			{Output: []agent.Item{agent.AssistantMessage("parent done")}},
+		}}
+		outer := &agent.Agent{Name: "Parent", Model: outerModel, Root: parentRoot, Tools: []agent.Tool{inner.AsTool("", "Run child")}}
+
+		result, err := agent.Run(t.Context(), outer, "trigger")
+
+		require.NoError(t, err)
+		require.Equal(t, "parent done", result.FinalOutput)
+		// The child resolved child.txt against its own root, never the parent's.
+		require.Contains(t, innerModel.requests[1].Input, agent.Item(agent.ToolOutput{CallID: "c1", Name: "read", Output: "1: child data"}))
+	})
+
+	t.Run("child cannot read the parent's root", func(t *testing.T) {
+		childDir := t.TempDir()
+		writeTestFile(t, filepath.Join(childDir, "child.txt"), "child data")
+		childRoot := openTestRoot(t, childDir)
+		parentDir := t.TempDir()
+		writeTestFile(t, filepath.Join(parentDir, "parent.txt"), "parent data")
+		parentRoot := openTestRoot(t, parentDir)
+
+		innerModel := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.ToolCall{ID: "c1", Name: "read", Arguments: `{"filePath":"parent.txt"}`}}},
+			{Output: []agent.Item{agent.AssistantMessage("child done")}},
+		}}
+		inner := &agent.Agent{Name: "Child", Model: innerModel, Root: childRoot, Tools: []agent.Tool{agent.ReadTool()}}
+
+		outerModel := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.ToolCall{ID: "call_1", Name: "Child", Arguments: `{"input":"read parent.txt"}`}}},
+			{Output: []agent.Item{agent.AssistantMessage("parent done")}},
+		}}
+		outer := &agent.Agent{Name: "Parent", Model: outerModel, Root: parentRoot, Tools: []agent.Tool{inner.AsTool("", "Run child")}}
+
+		_, err := agent.Run(t.Context(), outer, "trigger")
+
+		require.NoError(t, err)
+		// The child's read failed because parent.txt is outside its root; the
+		// recovered model-visible output proves the child never saw parent data.
+		output, ok := findToolOutput(innerModel.requests[1].Input, "c1")
+		require.True(t, ok)
+		require.Contains(t, output.Output, "parent.txt")
+		require.NotContains(t, output.Output, "parent data")
 	})
 }
 

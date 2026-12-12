@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/DavidNix/safeagent/go/agent"
 	"github.com/DavidNix/safeagent/go/llm"
@@ -153,6 +154,61 @@ func ExampleAgent_AsTool() {
 
 	// Output:
 	// A short summary of: Go favors composition.
+}
+
+func ExampleReadTool() {
+	dir, err := os.MkdirTemp("", "read-tool")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			fmt.Println(err)
+		}
+	}()
+
+	if err := os.WriteFile(dir+"/hello.txt", []byte("Hello, world!\n"), 0o600); err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	// The caller owns the root: SafeAgent never closes it.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			fmt.Println(err)
+		}
+	}()
+
+	// Setting a root grants no tools; each confined tool is registered
+	// explicitly, and the agent's run snapshots the root into its RunContext.
+	assistant := &agent.Agent{
+		Name: "assistant",
+		Model: modelFunc(func(_ context.Context, _ llm.ChatRequest) (*llm.ChatResponse, error) {
+			return textResponse("Ready."), nil
+		}),
+		Root:  root,
+		Tools: []agent.Tool{agent.ReadTool()},
+	}
+	if _, err := agent.Run(context.Background(), assistant, "ready"); err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	read, err := agent.ReadTool().OnInvoke(context.Background(), &agent.RunContext{Root: root}, `{"filePath":"hello.txt","limit":1}`)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println("read:", read)
+
+	// Output:
+	// read: 1: Hello, world!
 }
 
 func ExampleInputGuardrail() {
