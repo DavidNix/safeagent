@@ -229,7 +229,8 @@ output.
 
 `GrepTool` ("grep") searches eligible text files under a root-relative `path`
 (default `.`) for a Go regular expression in `pattern` (capped at 4 KiB and
-4,096 compiled instructions), optionally filtered by an `include` glob. Output
+4,096 compiled instructions), optionally filtered by an `include` glob
+(up to 1 KiB, matched against each file's base name). Output
 is `path:line: preview`, ordered by path then line, capped at 100 matches with
 each preview truncated to 2,000 runes without splitting UTF-8. Paths containing
 nonprinting characters or beginning with a double quote use Go string quoting.

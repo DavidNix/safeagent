@@ -32,6 +32,8 @@ const (
 	maxGrepArgsBytes = 64 << 10 // 64 KiB
 	// maxGrepPatternBytes caps the raw regular expression string length.
 	maxGrepPatternBytes = 4 << 10 // 4 KiB
+	// path.Match reparses the include glob for each candidate file.
+	maxGrepIncludeBytes = 1 << 10 // 1 KiB
 	// maxGrepRegexpInsts caps the compiled regexp/syntax instruction count so
 	// nested repetition patterns cannot allocate excessive memory.
 	maxGrepRegexpInsts = 4096
@@ -107,6 +109,9 @@ func invokeGrepTool(ctx context.Context, rc *RunContext, arguments string) (stri
 	}
 	incGlob := ""
 	if args.Include.Set && args.Include.Value != "" {
+		if len(args.Include.Value) > maxGrepIncludeBytes {
+			return "", fmt.Errorf("grep tool include exceeds %d bytes", maxGrepIncludeBytes)
+		}
 		if _, err := path.Match(args.Include.Value, ""); err != nil {
 			return "", fmt.Errorf("grep tool invalid include glob: %w", err)
 		}

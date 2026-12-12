@@ -171,6 +171,14 @@ func TestGrepTool(t *testing.T) {
 		require.ErrorContains(t, err, "invalid regexp")
 	})
 
+	t.Run("rejects oversized basename globs before walking", func(t *testing.T) {
+		root := openTestRoot(t, t.TempDir())
+		args := `{"pattern":"needle","include":"` + strings.Repeat("a", 1025) + `"}`
+
+		_, err := invoke(t, root, args)
+		require.EqualError(t, err, "grep tool include exceeds 1024 bytes")
+	})
+
 	t.Run("rejects an invalid include glob", func(t *testing.T) {
 		root := openTestRoot(t, t.TempDir())
 
