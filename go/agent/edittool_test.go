@@ -233,6 +233,19 @@ func TestEditTool(t *testing.T) {
 		require.EqualError(t, err, `edit "a.txt": old text occurs 2 times; must occur exactly once`)
 	})
 
+	t.Run("rejects overlapping matches without changing the file", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "a.txt")
+		writeTestFile(t, p, "ababa")
+		root := openTestRoot(t, dir)
+
+		_, err := invoke(t, root, `{"filePath":"a.txt","old":"aba","new":"x"}`)
+		require.EqualError(t, err, `edit "a.txt": old text has overlapping matches; must occur exactly once`)
+		got, err := os.ReadFile(p)
+		require.NoError(t, err)
+		require.Equal(t, "ababa", string(got))
+	})
+
 	t.Run("rejects invalid arguments", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, "a.txt"), "hello")

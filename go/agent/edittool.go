@@ -196,7 +196,12 @@ func updateEditFile(ctx context.Context, root *os.Root, target, oldText, newText
 	case count > 1:
 		return "", fmt.Errorf("edit %q: old text occurs %d times; must occur exactly once", sanitizeToolPath(target), count)
 	}
-	updated := []byte(strings.Replace(text, oldText, newText, 1))
+	// Count only finds disjoint matches. Check again one byte past the first start.
+	start := strings.Index(text, oldText)
+	if strings.Contains(text[start+1:], oldText) {
+		return "", fmt.Errorf("edit %q: old text has overlapping matches; must occur exactly once", sanitizeToolPath(target))
+	}
+	updated := []byte(text[:start] + newText + text[start+len(oldText):])
 	if err := validateEditContent(target, "update", updated); err != nil {
 		return "", err
 	}
