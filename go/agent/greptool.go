@@ -42,6 +42,10 @@ const (
 	// maxGrepDirEntries caps entries collected from a single directory so huge
 	// directories cannot cause unbounded allocation.
 	maxGrepDirEntries = 10000
+	// Empty files and excluded paths consume traversal work even when no
+	// file bytes are read. Limit both the total work and active recursion.
+	maxGrepTotalEntries = 100000
+	maxGrepDepth        = 128
 )
 
 // GrepTool returns the confined grep tool. It does not capture a root: each
@@ -235,7 +239,6 @@ func walkGrep(ctx context.Context, root *os.Root, target string, re *regexp.Rege
 	if li.Mode()&os.ModeSymlink != 0 {
 		return grepDirectSymlink(ctx, root, target, re, incGlob)
 	}
-	var totalBytes int64
 	if !li.IsDir() {
 		if !li.Mode().IsRegular() {
 			return nil, fmt.Errorf("grep %q: not a regular file", sanitizeToolPath(target))
@@ -244,6 +247,7 @@ func walkGrep(ctx context.Context, root *os.Root, target string, re *regexp.Rege
 			return nil, nil
 		}
 		var matches []grepMatch
+		var totalBytes int64
 		if err := grepDirectRegularFile(ctx, root, target, li, re, &matches, &totalBytes); err != nil {
 			return nil, err
 		}
@@ -251,7 +255,7 @@ func walkGrep(ctx context.Context, root *os.Root, target string, re *regexp.Rege
 	}
 
 	matches := make([]grepMatch, 0, min(maxGrepMatches, 16))
-	if err := walkGrepDir(ctx, root, target, li, re, incGlob, &matches, &totalBytes); err != nil {
+	if err := walkGrepDir(ctx, root, target, li, re, incGlob, &matches, &grepWalkBudget{}, 0); err != nil {
 		return nil, err
 	}
 	slices.SortFunc(matches, func(a, b grepMatch) int {
@@ -263,14 +267,22 @@ func walkGrep(ctx context.Context, root *os.Root, target string, re *regexp.Rege
 	return matches, nil
 }
 
-func walkGrepDir(ctx context.Context, root *os.Root, dirPath string, expected os.FileInfo, re *regexp.Regexp, incGlob string, matches *[]grepMatch, totalBytes *int64) error {
+type grepWalkBudget struct {
+	entries int
+	bytes   int64
+}
+
+func walkGrepDir(ctx context.Context, root *os.Root, dirPath string, expected os.FileInfo, re *regexp.Regexp, incGlob string, matches *[]grepMatch, budget *grepWalkBudget, depth int) error {
 	if len(*matches) >= maxGrepMatches {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	entries, err := readGrepDirEntries(ctx, root, dirPath, expected)
+	if depth > maxGrepDepth {
+		return fmt.Errorf("grep tool exceeds maximum search depth of %d", maxGrepDepth)
+	}
+	entries, err := readGrepDirEntries(ctx, root, dirPath, expected, budget)
 	if err != nil {
 		return err
 	}
@@ -288,7 +300,7 @@ func walkGrepDir(ctx context.Context, root *os.Root, dirPath string, expected os
 			if !includeAllowed(incGlob, childPath) {
 				continue
 			}
-			if err := grepSymlink(ctx, root, childPath, re, matches, totalBytes); err != nil {
+			if err := grepSymlink(ctx, root, childPath, re, matches, &budget.bytes); err != nil {
 				return err
 			}
 		case entry.IsDir():
@@ -299,14 +311,14 @@ func walkGrepDir(ctx context.Context, root *os.Root, dirPath string, expected os
 			if subLI.Mode()&os.ModeSymlink != 0 || !subLI.IsDir() {
 				continue
 			}
-			if err := walkGrepDir(ctx, root, childPath, subLI, re, incGlob, matches, totalBytes); err != nil {
+			if err := walkGrepDir(ctx, root, childPath, subLI, re, incGlob, matches, budget, depth+1); err != nil {
 				return err
 			}
 		case typ.IsRegular():
 			if !includeAllowed(incGlob, childPath) {
 				continue
 			}
-			if err := grepPathFile(ctx, root, childPath, re, matches, totalBytes); err != nil {
+			if err := grepPathFile(ctx, root, childPath, re, matches, &budget.bytes); err != nil {
 				return err
 			}
 		}
@@ -314,7 +326,7 @@ func walkGrepDir(ctx context.Context, root *os.Root, dirPath string, expected os
 	return nil
 }
 
-func readGrepDirEntries(ctx context.Context, root *os.Root, dirPath string, expected os.FileInfo) (entries []fs.DirEntry, err error) {
+func readGrepDirEntries(ctx context.Context, root *os.Root, dirPath string, expected os.FileInfo, budget *grepWalkBudget) (entries []fs.DirEntry, err error) {
 	f, err := openReadOnlyNonBlocking(root, dirPath)
 	if err != nil {
 		return nil, fmt.Errorf("grep %q: %w", sanitizeToolPath(dirPath), sanitizeToolErr(root, dirPath, err))
@@ -340,6 +352,10 @@ func readGrepDirEntries(ctx context.Context, root *os.Root, dirPath string, expe
 			return nil, err
 		}
 		batch, readErr := f.ReadDir(256)
+		budget.entries += len(batch)
+		if budget.entries > maxGrepTotalEntries {
+			return nil, fmt.Errorf("grep tool search exceeds %d directory entries", maxGrepTotalEntries)
+		}
 		entries = append(entries, batch...)
 		if len(entries) > maxGrepDirEntries {
 			return nil, fmt.Errorf("grep %q: directory exceeds %d entries", sanitizeToolPath(dirPath), maxGrepDirEntries)

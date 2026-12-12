@@ -233,11 +233,11 @@ output.
 is `path:line: preview`, ordered by path then line, capped at 100 matches with
 each preview truncated to 2,000 runes without splitting UTF-8. Paths containing
 nonprinting characters or beginning with a double quote use Go string quoting.
-Searches walk
-`*os.Root` incrementally with bounded directory batches (up to 10,000 entries
-per directory) and per-file/total byte caps (8 MiB per file, 64 MiB per search),
-streaming each logical line in full with bounded memory; symlinked directories
-(including a directly requested one) are not followed.
+Searches walk `*os.Root` incrementally to a depth of 128 below the requested
+directory. The walk allows 10,000 entries per directory and 100,000 entries
+overall, including excluded paths. It streams each logical line with bounded
+memory (8 MiB per file, 64 MiB per search). Symlinked directories (including
+a directly requested one) are skipped.
 
 `os.Root` defines the confinement: production target operations use only
 `*os.Root` methods — never subprocesses, package-level target-path filesystem

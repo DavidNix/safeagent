@@ -479,6 +479,33 @@ func TestGrepTool(t *testing.T) {
 		require.EqualError(t, err, "grep tool pattern exceeds complexity limit (4096 instructions)")
 	})
 
+	t.Run("bounds recursion through empty directories", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, strings.Repeat("d/", 129)), 0o700))
+		root := openTestRoot(t, dir)
+
+		_, err := invoke(t, root, `{"pattern":"needle"}`)
+		require.EqualError(t, err, "grep tool exceeds maximum search depth of 128")
+	})
+
+	t.Run("bounds total directory entries even when every file is excluded", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("requires 100,000 directory entries")
+		}
+		dir := t.TempDir()
+		for i := range 10 {
+			sub := filepath.Join(dir, fmt.Sprint(i))
+			require.NoError(t, os.Mkdir(sub, 0o700))
+			for j := range 10000 {
+				writeTestFile(t, filepath.Join(sub, fmt.Sprint(j)), "")
+			}
+		}
+		root := openTestRoot(t, dir)
+
+		_, err := invoke(t, root, `{"pattern":"needle","include":"*.go"}`)
+		require.EqualError(t, err, "grep tool search exceeds 100000 directory entries")
+	})
+
 	t.Run("rejects a file exceeding the per-file byte limit", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, "too_big.txt"), strings.Repeat("a", (8<<20)+1))
