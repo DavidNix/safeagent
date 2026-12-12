@@ -15,6 +15,26 @@ import (
 	"unicode/utf8"
 )
 
+// toolArgString parses a string argument while tracking presence via Set and
+// rejecting explicit JSON null values.
+type toolArgString struct {
+	Value string
+	Set   bool
+}
+
+func (s *toolArgString) UnmarshalJSON(b []byte) error {
+	if bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
+		return errors.New("must be a string, not null")
+	}
+	var v string
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	s.Value = v
+	s.Set = true
+	return nil
+}
+
 // decodeToolArgs validates raw JSON argument size and object shape, then
 // decodes into a pointer to a flat struct with explicit JSON field tags.
 func decodeToolArgs(toolName string, maxBytes int, arguments string, dst any) error {

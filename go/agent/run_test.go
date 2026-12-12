@@ -1994,6 +1994,19 @@ func TestRunner_Run(t *testing.T) {
 		require.ErrorAs(t, err, &userErr)
 	})
 
+	t.Run("grep tool without a root fails validation", func(t *testing.T) {
+		model := &fakeModel{responses: []fakeModelResponse{
+			{Output: []agent.Item{agent.AssistantMessage("unused")}},
+		}}
+		ag := &agent.Agent{Name: "assistant", Model: model, Tools: []agent.Tool{agent.GrepTool()}}
+
+		_, err := agent.Run(t.Context(), ag, "Hi")
+
+		require.EqualError(t, err, `agent "assistant" tool "grep" requires a Root`)
+		var userErr *agent.UserError
+		require.ErrorAs(t, err, &userErr)
+	})
+
 	t.Run("setting a root grants no tool automatically", func(t *testing.T) {
 		root := openTestRoot(t, t.TempDir())
 		model := &fakeModel{responses: []fakeModelResponse{

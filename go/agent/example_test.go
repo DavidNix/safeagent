@@ -211,6 +211,45 @@ func ExampleReadTool() {
 	// read: 1: Hello, world!
 }
 
+func ExampleGrepTool() {
+	dir, err := os.MkdirTemp("", "grep-tool")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			fmt.Println(err)
+		}
+	}()
+
+	if err := os.WriteFile(dir+"/hello.txt", []byte("Hello, world!\n"), 0o600); err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			fmt.Println(err)
+		}
+	}()
+
+	grep, err := agent.GrepTool().OnInvoke(context.Background(), &agent.RunContext{Root: root}, `{"pattern":"world"}`)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println("grep:", grep)
+
+	// Output:
+	// grep: hello.txt:1: Hello, world!
+}
+
 func ExampleInputGuardrail() {
 	guarded := &agent.Agent{
 		Name: "guarded",
