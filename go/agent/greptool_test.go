@@ -211,8 +211,7 @@ func TestGrepTool(t *testing.T) {
 		require.True(t, strings.HasPrefix(out, "a.txt:1: "), "unexpected output: %q", out)
 		preview := strings.TrimPrefix(out, "a.txt:1: ")
 		require.True(t, utf8.ValidString(preview), "preview splits a UTF-8 rune")
-		require.LessOrEqual(t, utf8.RuneCountInString(preview), 2000)
-		require.Less(t, utf8.RuneCountInString(preview), 3000, "preview was not truncated")
+		require.Equal(t, strings.Repeat("界", 2000), preview)
 	})
 
 	t.Run("bounds a huge single-line file", func(t *testing.T) {

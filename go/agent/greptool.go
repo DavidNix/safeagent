@@ -534,7 +534,7 @@ func grepFile(ctx context.Context, root *os.Root, f *os.File, p string, re *rege
 		}
 		line++
 		if matched {
-			*matches = append(*matches, grepMatch{path: p, line: line, preview: truncateRunes(lm.preview, maxGrepPreviewRunes)})
+			*matches = append(*matches, grepMatch{path: p, line: line, preview: string(lm.preview)})
 		}
 	}
 }
@@ -634,20 +634,6 @@ func (m *lineMatcher) ReadRune() (rune, int, error) {
 		m.previewRunes++
 	}
 	return rn, size, nil
-}
-
-// truncateRunes returns the first max runes of b without splitting a UTF-8
-// sequence. b must be valid UTF-8.
-func truncateRunes(b []byte, max int) string {
-	if max <= 0 {
-		return ""
-	}
-	i := 0
-	for n := 0; n < max && i < len(b); n++ {
-		_, size := utf8.DecodeRune(b[i:])
-		i += size
-	}
-	return string(b[:i])
 }
 
 // isBinaryRune reports whether r is a binary control rune: NUL, DEL, or a C0
