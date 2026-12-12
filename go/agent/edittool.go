@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -184,7 +185,7 @@ func createEditFile(ctx context.Context, root *os.Root, target string, content [
 }
 
 func updateEditFile(ctx context.Context, root *os.Root, target, oldText, newText string) (string, error) {
-	existing, mode, fileID, err := readEditTarget(ctx, root, target)
+	existing, fileID, err := readEditTarget(ctx, root, target)
 	if err != nil {
 		return "", err
 	}
@@ -205,29 +206,28 @@ func updateEditFile(ctx context.Context, root *os.Root, target, oldText, newText
 	if err := validateEditContent(target, "update", updated); err != nil {
 		return "", err
 	}
-	if err := commitEditUpdate(ctx, root, target, updated, mode, fileID); err != nil {
+	if err := commitEditUpdate(ctx, root, target, existing, updated, fileID); err != nil {
 		return "", err
 	}
 	return "updated " + target, nil
 }
 
-func readEditTarget(ctx context.Context, root *os.Root, target string) ([]byte, os.FileMode, os.FileInfo, error) {
+func readEditTarget(ctx context.Context, root *os.Root, target string) ([]byte, os.FileInfo, error) {
 	fi, err := root.Lstat(target)
 	if err != nil {
-		return nil, 0, nil, fmt.Errorf("edit %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
+		return nil, nil, fmt.Errorf("edit %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil, 0, nil, fmt.Errorf("edit %q: not a regular file", sanitizeToolPath(target))
+		return nil, nil, fmt.Errorf("edit %q: not a regular file", sanitizeToolPath(target))
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, 0, nil, fmt.Errorf("edit tool: %w", err)
+		return nil, nil, fmt.Errorf("edit tool: %w", err)
 	}
 	content, err := readEditFile(ctx, root, target, fi)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, nil, err
 	}
-	// Preserve standard permission bits only; strip setuid/setgid/sticky bits.
-	return content, fi.Mode().Perm(), fi, nil
+	return content, fi, nil
 }
 
 func readEditFile(ctx context.Context, root *os.Root, target string, expected os.FileInfo) ([]byte, error) {
@@ -301,7 +301,7 @@ func writeEditBounded(ctx context.Context, f *os.File, content []byte) error {
 	return nil
 }
 
-func commitEditUpdate(ctx context.Context, root *os.Root, target string, content []byte, mode os.FileMode, fileID os.FileInfo) error {
+func commitEditUpdate(ctx context.Context, root *os.Root, target string, existing, content []byte, fileID os.FileInfo) error {
 	if err := revalidateEditTarget(ctx, root, target, fileID); err != nil {
 		return fmt.Errorf("edit update %q: %w", sanitizeToolPath(target), err)
 	}
@@ -321,7 +321,8 @@ func commitEditUpdate(ctx context.Context, root *os.Root, target string, content
 		if err := writeEditBounded(ctx, f, content); err != nil {
 			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, false))
 		}
-		if err := f.Chmod(mode); err != nil {
+		// Strip setuid, setgid, and sticky bits.
+		if err := f.Chmod(fileID.Mode().Perm()); err != nil {
 			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, false))
 		}
 		if err := f.Sync(); err != nil {
@@ -330,8 +331,13 @@ func commitEditUpdate(ctx context.Context, root *os.Root, target string, content
 		if err := f.Close(); err != nil {
 			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, true))
 		}
-		if err := ctx.Err(); err != nil {
-			return editCleanupError(root, target, "update", fmt.Errorf("edit tool: %w", err), cleanEditTemp(root, name, nil, true))
+		// An in-place writer can change the contents without changing file identity.
+		current, currentID, err := readEditTarget(ctx, root, target)
+		if err != nil {
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, true))
+		}
+		if !os.SameFile(fileID, currentID) || !bytes.Equal(existing, current) {
+			return editCleanupError(root, target, "update", errors.New("target changed since preflight"), cleanEditTemp(root, name, nil, true))
 		}
 		if err := revalidateEditTarget(ctx, root, target, fileID); err != nil {
 			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, true))
@@ -355,7 +361,7 @@ func revalidateEditTarget(ctx context.Context, root *os.Root, target string, exp
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return errors.New("not a regular file")
 	}
-	if !os.SameFile(expected, fi) {
+	if !os.SameFile(expected, fi) || expected.Mode() != fi.Mode() {
 		return errors.New("target changed since preflight")
 	}
 	return nil

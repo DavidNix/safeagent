@@ -431,7 +431,11 @@ func TestEditTool(t *testing.T) {
 		writeTestFile(t, filepath.Join(dir, "a.txt"), "original\n")
 		root := openTestRoot(t, dir)
 
-		ctx := &editTempSwapCtx{Context: t.Context(), dir: dir}
+		ctx := &editTempSwapCtx{Context: t.Context(), dir: dir, swap: func(string) {
+			target := filepath.Join(dir, "a.txt")
+			require.NoError(t, os.Rename(target, target+".old"))
+			writeTestFile(t, target, "replacement\n")
+		}}
 		_, err := agent.EditTool().OnInvoke(ctx, &agent.RunContext{Root: root}, marshalEditArgs(t, map[string]any{
 			"filePath": "a.txt",
 			"old":      "original",
@@ -442,6 +446,42 @@ func TestEditTool(t *testing.T) {
 		got, readErr := os.ReadFile(filepath.Join(dir, "a.txt"))
 		require.NoError(t, readErr)
 		require.Equal(t, "replacement\n", string(got))
+	})
+
+	t.Run("rejects an in-place rewrite with unchanged size and timestamp", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "a.txt")
+		writeTestFile(t, target, "original")
+		info, err := os.Stat(target)
+		require.NoError(t, err)
+		root := openTestRoot(t, dir)
+		ctx := &editTempSwapCtx{Context: t.Context(), dir: dir, swap: func(string) {
+			writeTestFile(t, target, "external")
+			require.NoError(t, os.Chtimes(target, info.ModTime(), info.ModTime()))
+		}}
+
+		_, err = agent.EditTool().OnInvoke(ctx, &agent.RunContext{Root: root}, `{"filePath":"a.txt","old":"original","new":"mine"}`)
+		require.EqualError(t, err, `edit update "a.txt": target changed since preflight`)
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		require.Equal(t, "external", string(got))
+	})
+
+	t.Run("does not undo a concurrent permission restriction", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "a.txt")
+		writeTestFile(t, target, "original")
+		require.NoError(t, os.Chmod(target, 0o644))
+		root := openTestRoot(t, dir)
+		ctx := &editTempSwapCtx{Context: t.Context(), dir: dir, swap: func(string) {
+			require.NoError(t, os.Chmod(target, 0o600))
+		}}
+
+		_, err := agent.EditTool().OnInvoke(ctx, &agent.RunContext{Root: root}, `{"filePath":"a.txt","old":"original","new":"mine"}`)
+		require.EqualError(t, err, `edit update "a.txt": target changed since preflight`)
+		info, err := os.Stat(target)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	})
 
 	t.Run("requires active root and agent validation", func(t *testing.T) {
@@ -585,6 +625,7 @@ func TestEditTool(t *testing.T) {
 
 type editTempSwapCtx struct {
 	context.Context
+	swap func(string)
 	dir  string
 	once sync.Once
 }
@@ -596,12 +637,7 @@ func (c *editTempSwapCtx) Err() error {
 	}
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), ".edit.tmp.") {
-			c.once.Do(func() {
-				target := filepath.Join(c.dir, "a.txt")
-				if os.Remove(target) == nil {
-					_ = os.WriteFile(target, []byte("replacement\n"), 0o600)
-				}
-			})
+			c.once.Do(func() { c.swap(filepath.Join(c.dir, e.Name())) })
 			break
 		}
 	}
