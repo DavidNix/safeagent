@@ -453,6 +453,30 @@ func TestReadTool(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects malformed Unicode without selecting a replacement filename", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "�"), "replacement")
+		root := openTestRoot(t, dir)
+		for _, args := range []string{
+			`{"filePath":"` + "\xff" + `"}`,
+			`{"filePath":"\ud800"}`,
+			`{"filePath":"\udc00"}`,
+		} {
+			_, err := invoke(t, root, args)
+			require.EqualError(t, err, "parse read tool arguments: invalid Unicode")
+		}
+
+		writeTestFile(t, filepath.Join(dir, "🎉"), "valid")
+		for _, args := range []string{`{"filePath":"🎉"}`, `{"filePath":"\ud83c\udf89"}`} {
+			out, err := invoke(t, root, args)
+			require.NoError(t, err)
+			require.Equal(t, "1: valid", out)
+		}
+		out, err := invoke(t, root, `{"filePath":"\ufffd"}`)
+		require.NoError(t, err)
+		require.Equal(t, "1: replacement", out)
+	})
+
 	t.Run("rejects oversized raw arguments", func(t *testing.T) {
 		root := openTestRoot(t, t.TempDir())
 		oversized := `{"filePath":"` + strings.Repeat("a", (64<<10)+1) + `"}`

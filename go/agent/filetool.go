@@ -8,7 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // decodeToolArgs validates raw JSON argument size and object shape, then
@@ -21,6 +24,9 @@ func decodeToolArgs(toolName string, maxBytes int, arguments string, dst any) er
 	if err := json.Unmarshal([]byte(arguments), &raw); err != nil {
 		return fmt.Errorf("parse %s tool arguments: %w", toolName, err)
 	}
+	if !validToolUnicode(arguments) {
+		return fmt.Errorf("parse %s tool arguments: invalid Unicode", toolName)
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return fmt.Errorf("parse %s tool arguments: arguments must be a JSON object", toolName)
@@ -31,6 +37,41 @@ func decodeToolArgs(toolName string, maxBytes int, arguments string, dst any) er
 		return fmt.Errorf("parse %s tool arguments: %w", toolName, err)
 	}
 	return nil
+}
+
+// encoding/json replaces invalid UTF-8 and unpaired surrogate escapes with
+// U+FFFD. Reject them before a different path or different content is used.
+// The input has already passed JSON syntax validation.
+func validToolUnicode(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for {
+		_, escape, ok := strings.Cut(s, "\\")
+		if !ok {
+			return true
+		}
+		if escape[0] != 'u' {
+			s = escape[1:]
+			continue
+		}
+		code, err := strconv.ParseUint(escape[1:5], 16, 16)
+		if err != nil {
+			return false
+		}
+		s = escape[5:]
+		if !utf16.IsSurrogate(rune(code)) {
+			continue
+		}
+		if len(s) < 6 || !strings.HasPrefix(s, "\\u") {
+			return false
+		}
+		next, err := strconv.ParseUint(s[2:6], 16, 16)
+		if err != nil || utf16.DecodeRune(rune(code), rune(next)) == utf8.RuneError {
+			return false
+		}
+		s = s[6:]
+	}
 }
 
 // isBinary reports whether content contains binary control bytes: NUL, DEL, or
