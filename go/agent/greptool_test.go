@@ -420,6 +420,21 @@ func TestGrepTool(t *testing.T) {
 		require.EqualError(t, err, `grep "pipe": not a regular file`)
 	})
 
+	t.Run("skips fifo symlinks during walks but rejects direct requests", func(t *testing.T) {
+		dir := t.TempDir()
+		createFIFO(t, filepath.Join(dir, "pipe"))
+		require.NoError(t, os.Symlink("pipe", filepath.Join(dir, "link")))
+		writeTestFile(t, filepath.Join(dir, "a.txt"), "needle")
+		root := openTestRoot(t, dir)
+
+		out, err := invoke(t, root, `{"pattern":"needle"}`)
+		require.NoError(t, err)
+		require.Equal(t, "a.txt:1: needle", out)
+
+		_, err = invoke(t, root, `{"pattern":"needle","path":"link"}`)
+		require.EqualError(t, err, `grep "link": not a regular file`)
+	})
+
 	t.Run("skips non-regular entries during a directory search", func(t *testing.T) {
 		dir := t.TempDir()
 		createFIFO(t, filepath.Join(dir, "pipe"))

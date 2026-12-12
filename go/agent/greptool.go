@@ -301,13 +301,6 @@ func walkGrepDir(ctx context.Context, root *os.Root, dirPath string, expected os
 		childPath := path.Join(dirPath, entry.Name())
 		typ := entry.Type()
 		switch {
-		case typ&fs.ModeSymlink != 0:
-			if !includeAllowed(incGlob, childPath) {
-				continue
-			}
-			if err := grepSymlink(ctx, root, childPath, re, matches, &budget.bytes); err != nil {
-				return err
-			}
 		case entry.IsDir():
 			subLI, err := root.Lstat(childPath)
 			if err != nil {
@@ -319,7 +312,7 @@ func walkGrepDir(ctx context.Context, root *os.Root, dirPath string, expected os
 			if err := walkGrepDir(ctx, root, childPath, subLI, re, incGlob, matches, budget, depth+1); err != nil {
 				return err
 			}
-		case typ.IsRegular():
+		case typ.IsRegular(), typ&fs.ModeSymlink != 0:
 			if !includeAllowed(incGlob, childPath) {
 				continue
 			}
@@ -453,7 +446,8 @@ func grepDirectRegularFile(ctx context.Context, root *os.Root, target string, ex
 	return grepFile(ctx, root, f, target, re, matches, totalBytes)
 }
 
-// grepPathFile opens and searches a regular file found during the walk.
+// grepPathFile searches a file or symlink found during the walk only if
+// the opened target is a regular file.
 func grepPathFile(ctx context.Context, root *os.Root, filePath string, re *regexp.Regexp, matches *[]grepMatch, totalBytes *int64) (err error) {
 	f, err := openReadOnlyNonBlocking(root, filePath)
 	if err != nil {
@@ -472,36 +466,8 @@ func grepPathFile(ctx context.Context, root *os.Root, filePath string, re *regex
 	if err != nil {
 		return fmt.Errorf("grep %q: %w", sanitizeToolPath(filePath), sanitizeToolErr(root, filePath, err))
 	}
-	if fi.IsDir() || !fi.Mode().IsRegular() {
-		return nil // skip targets swapped to non-regular files or directories after enumeration
-	}
-	return grepFile(ctx, root, f, filePath, re, matches, totalBytes)
-}
-
-// grepSymlink resolves a symlink found during the walk. In-root file symlinks
-// are searched; symlinked directories and other non-regular targets are not
-// followed. A symlink that escapes the root fails.
-func grepSymlink(ctx context.Context, root *os.Root, filePath string, re *regexp.Regexp, matches *[]grepMatch, totalBytes *int64) (err error) {
-	f, err := openReadOnlyNonBlocking(root, filePath)
-	if err != nil {
-		return fmt.Errorf("grep %q: %w", sanitizeToolPath(filePath), sanitizeToolErr(root, filePath, err))
-	}
-	defer func() {
-		if cerr := closeGrepFile(root, f, filePath); cerr != nil {
-			if err != nil {
-				err = errors.Join(err, cerr)
-				return
-			}
-			err = cerr
-		}
-	}()
-	fi, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("grep %q: %w", sanitizeToolPath(filePath), sanitizeToolErr(root, filePath, err))
-	}
-	switch {
-	case fi.IsDir(), !fi.Mode().IsRegular():
-		return nil // do not follow symlinked dirs or non-regular targets
+	if !fi.Mode().IsRegular() {
+		return nil
 	}
 	return grepFile(ctx, root, f, filePath, re, matches, totalBytes)
 }
