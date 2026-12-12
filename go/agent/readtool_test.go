@@ -389,16 +389,18 @@ func TestReadTool(t *testing.T) {
 		require.Equal(t, "2: two", out)
 	})
 
-	t.Run("keeps a multibyte rune across the byte cap", func(t *testing.T) {
+	t.Run("drops only the multibyte rune that straddles the byte cap", func(t *testing.T) {
 		dir := t.TempDir()
 		// A valid 4-byte rune straddles the 1 MiB read cap.
-		content := strings.Repeat("a", 1<<20-2) + "🎉"
+		prefix := strings.Repeat("a", 1<<20-2)
+		content := prefix + "🎉"
 		writeTestFile(t, filepath.Join(dir, "cap.txt"), content)
 		root := openTestRoot(t, dir)
 
 		out, err := invoke(t, root, `{"filePath":"cap.txt"}`)
 		require.NoError(t, err)
-		require.Contains(t, out, "1: ")
+		require.Equal(t, len("1: ")+len(prefix), len(out))
+		require.Equal(t, "1: "+prefix, out)
 	})
 
 	t.Run("cancellation aborts a read in progress", func(t *testing.T) {
