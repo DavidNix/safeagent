@@ -202,14 +202,21 @@ func estimateSyntaxCost(re *syntax.Regexp, limit int) (int, bool) {
 }
 
 func normalizeGrepTarget(raw string) (string, error) {
+	if strings.IndexByte(raw, 0) >= 0 {
+		return "", errors.New("grep tool path contains a NUL byte")
+	}
+	raw = filepath.ToSlash(raw)
 	if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) {
 		return "", fmt.Errorf("grep %q: absolute paths are not allowed", sanitizeToolPath(raw))
 	}
-	clean := path.Clean(raw)
-	if clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", fmt.Errorf("grep %q: path escapes root", sanitizeToolPath(raw))
+	// Cleaning a parent component can silently discard a symlink or a
+	// nonexistent directory and search a different subtree.
+	for part := range strings.SplitSeq(raw, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("grep %q: parent path components are not allowed", sanitizeToolPath(raw))
+		}
 	}
-	return clean, nil
+	return path.Clean(raw), nil
 }
 
 // grepMatch is a single search result, rendered after deterministic sorting.

@@ -110,6 +110,22 @@ func TestGrepTool(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects parent components before cleaning the path", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "a.txt"), "needle")
+		root := openTestRoot(t, dir)
+
+		_, err := invoke(t, root, `{"pattern":"needle","path":"missing/../a.txt"}`)
+		require.EqualError(t, err, `grep "a.txt": parent path components are not allowed`)
+	})
+
+	t.Run("rejects NUL bytes before cleaning the path", func(t *testing.T) {
+		root := openTestRoot(t, t.TempDir())
+
+		_, err := invoke(t, root, `{"pattern":"needle","path":"bad\u0000/.."}`)
+		require.EqualError(t, err, "grep tool path contains a NUL byte")
+	})
+
 	t.Run("filters files by an include glob recursively", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, "a.go"), "needle in go")
