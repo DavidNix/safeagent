@@ -27,6 +27,9 @@ const (
 	// maxEditArgsBytes bounds the raw encoded arguments string before any copy
 	// or JSON decoding.
 	maxEditArgsBytes = 8 << 20 // 8 MiB
+	// Bound path parsing and the directories a single create can request.
+	maxEditPathBytes = 4096
+	maxEditPathDepth = 128
 )
 
 // EditTool returns the confined guarded edit tool. It does not capture a root:
@@ -104,6 +107,14 @@ func parseEditArgs(arguments string) (editToolArgs, error) {
 	}
 	if !args.FilePath.Set || args.FilePath.Value == "" {
 		return editToolArgs{}, errors.New("edit tool filePath is required")
+	}
+	switch {
+	case len(args.FilePath.Value) > maxEditPathBytes:
+		return editToolArgs{}, fmt.Errorf("edit tool filePath exceeds %d bytes", maxEditPathBytes)
+	case strings.Count(args.FilePath.Value, "/") >= maxEditPathDepth:
+		return editToolArgs{}, fmt.Errorf("edit tool filePath exceeds %d components", maxEditPathDepth)
+	case strings.ContainsRune(args.FilePath.Value, 0):
+		return editToolArgs{}, errors.New("edit tool filePath contains NUL")
 	}
 	if !args.New.Set {
 		return editToolArgs{}, errors.New("edit tool new is required")

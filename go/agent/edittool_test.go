@@ -284,6 +284,28 @@ func TestEditTool(t *testing.T) {
 		require.EqualError(t, err, "edit tool arguments exceed 8388608 bytes")
 	})
 
+	t.Run("bounds path work before creating directories", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			path string
+			want string
+		}{
+			{"NUL byte", "sub/a\x00b", "edit tool filePath contains NUL"},
+			{"too long", "sub/" + strings.Repeat("a", 4093), "edit tool filePath exceeds 4096 bytes"},
+			{"too deep", strings.Repeat("a/", 128) + "x", "edit tool filePath exceeds 128 components"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				root := openTestRoot(t, dir)
+				_, err := invoke(t, root, marshalEditArgs(t, map[string]any{"filePath": tc.path, "new": "x"}))
+				require.EqualError(t, err, tc.want)
+				entries, err := os.ReadDir(dir)
+				require.NoError(t, err)
+				require.Empty(t, entries)
+			})
+		}
+	})
+
 	t.Run("rejects non-canonical and escaping paths without leaking host paths", func(t *testing.T) {
 		rootDir := t.TempDir()
 		outside := t.TempDir()

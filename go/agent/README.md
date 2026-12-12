@@ -248,7 +248,8 @@ mixed directory, narrow `path` or use an `include` glob such as `*.go` to
 avoid binary files like `.git/index`.
 
 `EditTool` ("edit") updates or creates a UTF-8 text file using `filePath`
-(a canonical root-relative slash path), `new`, and optional `old`. When `old`
+(a canonical root-relative slash path limited to 4,096 bytes and 128
+components), `new`, and optional `old`. When `old`
 is supplied, it must be non-empty and match **exactly once** in an existing
 regular, non-symlink file; `old` is replaced with `new`. When `old` is omitted,
 `EditTool` is create-only (`O_CREATE|O_EXCL`): it creates missing parent
