@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -44,6 +45,25 @@ func TestReadTool(t *testing.T) {
 		out, err := invoke(t, root, `{"filePath":"."}`)
 		require.NoError(t, err)
 		require.Equal(t, "a.txt\nb.txt\nsub/", out)
+	})
+
+	t.Run("quotes misleading names in directory listings", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows does not allow newlines or quotes in filenames")
+		}
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "b\nc"), "")
+		writeTestFile(t, filepath.Join(dir, "\"file\""), "")
+		writeTestFile(t, filepath.Join(dir, "a"), "")
+		out, err := invoke(t, openTestRoot(t, dir), `{"filePath":"."}`)
+		require.NoError(t, err)
+		require.Equal(t, `"\"file\""`+"\na\n"+`"b\nc"`, out)
+	})
+
+	t.Run("quotes misleading names in filesystem errors", func(t *testing.T) {
+		_, err := invoke(t, openTestRoot(t, t.TempDir()), `{"filePath":"missing\nextra"}`)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "\n")
 	})
 
 	t.Run("paginates a file with offset and limit", func(t *testing.T) {

@@ -288,7 +288,11 @@ func readDirBounded(ctx context.Context, f *os.File) ([]string, error) {
 func joinWindow(items []string, offset, limit int) string {
 	start := min(max(offset-1, 0), len(items))
 	end := min(start+limit, len(items))
-	return strings.Join(items[start:end], "\n")
+	window := items[start:end]
+	for i, name := range window {
+		window[i] = formatToolPath(name)
+	}
+	return strings.Join(window, "\n")
 }
 
 // renderFileLines renders content as line-numbered text, windowed to the given

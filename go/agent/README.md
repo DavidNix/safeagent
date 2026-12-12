@@ -216,8 +216,9 @@ text without binary control bytes is accepted.
 
 `ReadTool` ("read") takes a root-relative `filePath` and returns line-numbered
 UTF-8 text for a regular file (`1: ...`) or a sorted directory listing
-(directories suffixed with `/`). `offset` (1-based) and `limit` (default 2,000,
-maximum 10,000) page long files and listings. Reads are bounded: file content
+(directories suffixed with `/`). Names containing nonprinting characters or
+beginning with a double quote use Go string quoting. `offset` (1-based) and `limit`
+(default 2,000, maximum 10,000) page long files and listings. Reads are bounded: file content
 and directory listing names are each capped at the first 1 MiB read from byte 0
 (or the first 10,000 directory entries collected before sorting), at most
 10,000 lines or entries are returned, and context cancellation is honored

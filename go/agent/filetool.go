@@ -86,7 +86,7 @@ func sanitizeToolErr(root *os.Root, target string, err error) error {
 	if errors.As(err, &pe) {
 		return &os.PathError{
 			Op:   pe.Op,
-			Path: sanitizePathInRoot(root, target, pe.Path),
+			Path: formatToolPath(sanitizePathInRoot(root, target, pe.Path)),
 			Err:  pe.Err,
 		}
 	}
@@ -94,8 +94,8 @@ func sanitizeToolErr(root *os.Root, target string, err error) error {
 	if errors.As(err, &le) {
 		return &os.LinkError{
 			Op:  le.Op,
-			Old: sanitizePathInRoot(root, target, le.Old),
-			New: sanitizePathInRoot(root, target, le.New),
+			Old: formatToolPath(sanitizePathInRoot(root, target, le.Old)),
+			New: formatToolPath(sanitizePathInRoot(root, target, le.New)),
 			Err: le.Err,
 		}
 	}
