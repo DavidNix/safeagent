@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,7 +16,7 @@ import (
 )
 
 // decodeToolArgs validates raw JSON argument size and object shape, then
-// decodes into dst while rejecting unknown fields.
+// decodes into a pointer to a flat struct with explicit JSON field tags.
 func decodeToolArgs(toolName string, maxBytes int, arguments string, dst any) error {
 	if maxBytes > 0 && len(arguments) > maxBytes {
 		return fmt.Errorf("%s tool arguments exceed %d bytes", toolName, maxBytes)
@@ -31,10 +32,35 @@ func decodeToolArgs(toolName string, maxBytes int, arguments string, dst any) er
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return fmt.Errorf("parse %s tool arguments: arguments must be a JSON object", toolName)
 	}
+	// Struct decoding folds case and silently overwrites duplicates. Resolve
+	// each key by its exact tag and consume each field at most once.
+	v := reflect.ValueOf(dst).Elem()
+	fields := make(map[string]any, v.NumField())
+	for i := range v.NumField() {
+		name, _, _ := strings.Cut(v.Type().Field(i).Tag.Get("json"), ",")
+		fields[name] = v.Field(i).Addr().Interface()
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	if _, err := dec.Token(); err != nil {
 		return fmt.Errorf("parse %s tool arguments: %w", toolName, err)
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("parse %s tool arguments: %w", toolName, err)
+		}
+		name := key.(string) // validated JSON object
+		field, ok := fields[name]
+		if !ok {
+			return fmt.Errorf("parse %s tool arguments: json: unknown field %q", toolName, name)
+		}
+		if field == nil {
+			return fmt.Errorf("parse %s tool arguments: duplicate field %q", toolName, name)
+		}
+		if err := dec.Decode(field); err != nil {
+			return fmt.Errorf("parse %s tool arguments: %w", toolName, err)
+		}
+		fields[name] = nil
 	}
 	return nil
 }

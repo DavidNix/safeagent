@@ -436,6 +436,9 @@ func TestReadTool(t *testing.T) {
 			arguments string
 			err       string
 		}{
+			{name: "duplicate key", arguments: `{"filePath":"a","file\u0050ath":"b"}`, err: `parse read tool arguments: duplicate field "filePath"`},
+			{name: "case alias", arguments: `{"filePath":"a","FILEPATH":"b"}`, err: `parse read tool arguments: json: unknown field "FILEPATH"`},
+			{name: "repeated limit", arguments: `{"filePath":"a","limit":1,"limit":2}`, err: `parse read tool arguments: duplicate field "limit"`},
 			{name: "null object", arguments: `null`, err: `parse read tool arguments: arguments must be a JSON object`},
 			{name: "array object", arguments: `[1,2]`, err: `parse read tool arguments: arguments must be a JSON object`},
 			{name: "missing filePath", arguments: `{"offset":1}`, err: `read tool filePath is required`},
