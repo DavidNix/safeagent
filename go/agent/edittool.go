@@ -169,17 +169,24 @@ func createEditFile(ctx context.Context, root *os.Root, target string, content [
 	if err != nil {
 		return "", fmt.Errorf("edit create %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 	}
+	outputID, err := f.Stat()
+	if err != nil {
+		return "", editCleanupError(root, target, "create", err, sanitizeToolErr(root, target, f.Close()))
+	}
 	if err := writeEditBounded(ctx, f, content); err != nil {
-		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, f, false))
+		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, f, outputID))
 	}
 	if err := f.Sync(); err != nil {
-		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, f, false))
+		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, f, outputID))
 	}
 	if err := f.Close(); err != nil {
-		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, f, true))
+		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, nil, outputID))
 	}
 	if err := ctx.Err(); err != nil {
-		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, nil, true))
+		return "", editCleanupError(root, target, "create", err, cleanEditTemp(root, target, nil, outputID))
+	}
+	if err := checkEditOutput(root, target, outputID); err != nil {
+		return "", fmt.Errorf("edit create %q: %w", sanitizeToolPath(target), err)
 	}
 	return "created " + target, nil
 }
@@ -318,32 +325,39 @@ func commitEditUpdate(ctx context.Context, root *os.Root, target string, existin
 			}
 			return fmt.Errorf("edit update %q: %w", sanitizeToolPath(target), sanitizeToolErr(root, target, err))
 		}
+		outputID, err := f.Stat()
+		if err != nil {
+			return editCleanupError(root, target, "update", err, sanitizeToolErr(root, name, f.Close()))
+		}
 		if err := writeEditBounded(ctx, f, content); err != nil {
-			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, false))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, outputID))
 		}
 		// Strip setuid, setgid, and sticky bits.
 		if err := f.Chmod(fileID.Mode().Perm()); err != nil {
-			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, false))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, outputID))
 		}
 		if err := f.Sync(); err != nil {
-			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, false))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, outputID))
 		}
 		if err := f.Close(); err != nil {
-			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, f, true))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, outputID))
 		}
 		// An in-place writer can change the contents without changing file identity.
 		current, currentID, err := readEditTarget(ctx, root, target)
 		if err != nil {
-			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, true))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, outputID))
 		}
 		if !os.SameFile(fileID, currentID) || !bytes.Equal(existing, current) {
-			return editCleanupError(root, target, "update", errors.New("target changed since preflight"), cleanEditTemp(root, name, nil, true))
+			return editCleanupError(root, target, "update", errors.New("target changed since preflight"), cleanEditTemp(root, name, nil, outputID))
 		}
 		if err := revalidateEditTarget(ctx, root, target, fileID); err != nil {
-			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, true))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, outputID))
+		}
+		if err := checkEditOutput(root, name, outputID); err != nil {
+			return fmt.Errorf("edit update %q: %w", sanitizeToolPath(target), err)
 		}
 		if err := root.Rename(name, target); err != nil {
-			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, true))
+			return editCleanupError(root, target, "update", err, cleanEditTemp(root, name, nil, outputID))
 		}
 		return nil
 	}
@@ -378,12 +392,26 @@ func editFileCloseError(root *os.Root, target string, readErr, closeErr error) e
 	return fmt.Errorf("edit %q: %w", sanitizeToolPath(target), errors.Join(errs...))
 }
 
-func cleanEditTemp(root *os.Root, name string, f *os.File, closed bool) error {
+func checkEditOutput(root *os.Root, name string, expected os.FileInfo) error {
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return sanitizeToolErr(root, name, err)
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(fi, expected) {
+		return errors.New("output file replaced")
+	}
+	return nil
+}
+
+func cleanEditTemp(root *os.Root, name string, f *os.File, expected os.FileInfo) error {
 	var errs []error
-	if f != nil && !closed {
+	if f != nil {
 		if err := f.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close: %w", sanitizeToolErr(root, name, err)))
 		}
+	}
+	if err := checkEditOutput(root, name, expected); err != nil {
+		return errors.Join(append(errs, err)...)
 	}
 	if err := root.Remove(name); err != nil {
 		errs = append(errs, fmt.Errorf("remove: %w", sanitizeToolErr(root, name, err)))

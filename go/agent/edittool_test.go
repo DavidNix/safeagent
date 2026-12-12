@@ -484,6 +484,59 @@ func TestEditTool(t *testing.T) {
 		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	})
 
+	t.Run("refuses to install a replacement temporary file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "a.txt")
+		writeTestFile(t, target, "original")
+		root := openTestRoot(t, dir)
+		var temp string
+		ctx := &editTempSwapCtx{Context: t.Context(), dir: dir, swap: func(name string) {
+			temp = name
+			require.NoError(t, os.Rename(name, name+".old"))
+			writeTestFile(t, name, "external")
+		}}
+
+		_, err := agent.EditTool().OnInvoke(ctx, &agent.RunContext{Root: root}, `{"filePath":"a.txt","old":"original","new":"mine"}`)
+		require.EqualError(t, err, `edit update "a.txt": output file replaced`)
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		require.Equal(t, "original", string(got))
+		got, err = os.ReadFile(temp)
+		require.NoError(t, err)
+		require.Equal(t, "external", string(got))
+	})
+
+	for _, cancelCreate := range []bool{false, true} {
+		name := "reports a replaced create target"
+		if cancelCreate {
+			name = "does not remove a replacement file on cancellation"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			root := openTestRoot(t, dir)
+			base, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := &editTempSwapCtx{Context: base, dir: dir, watch: "new.txt", swap: func(name string) {
+				require.NoError(t, os.Rename(name, name+".old"))
+				writeTestFile(t, name, "external")
+				if cancelCreate {
+					cancel()
+				}
+			}}
+
+			_, err := agent.EditTool().OnInvoke(ctx, &agent.RunContext{Root: root}, `{"filePath":"new.txt","new":"mine"}`)
+			switch {
+			case cancelCreate:
+				require.ErrorIs(t, err, context.Canceled)
+			default:
+				require.EqualError(t, err, `edit create "new.txt": output file replaced`)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, "new.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "external", string(got))
+		})
+	}
+
 	t.Run("requires active root and agent validation", func(t *testing.T) {
 		tool := agent.EditTool()
 		args := `{"filePath":"a.txt","new":"x"}`
@@ -625,9 +678,10 @@ func TestEditTool(t *testing.T) {
 
 type editTempSwapCtx struct {
 	context.Context
-	swap func(string)
-	dir  string
-	once sync.Once
+	swap  func(string)
+	dir   string
+	watch string
+	once  sync.Once
 }
 
 func (c *editTempSwapCtx) Err() error {
@@ -636,7 +690,7 @@ func (c *editTempSwapCtx) Err() error {
 		return c.Context.Err()
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".edit.tmp.") {
+		if e.Name() == c.watch || strings.HasPrefix(e.Name(), ".edit.tmp.") {
 			c.once.Do(func() { c.swap(filepath.Join(c.dir, e.Name())) })
 			break
 		}

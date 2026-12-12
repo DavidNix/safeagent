@@ -261,9 +261,11 @@ atomically via a same-directory temp file (`Chmod`, `Sync`, `Close`,
 `os.SameFile` identity revalidation, `Rename`), preserving BOM, line endings,
 trailing-newline state, and standard permission bits (stripping setuid, setgid,
 and sticky bits). Before renaming, the tool rechecks the target’s identity,
-permissions, and content. These checks cannot exclude external writers between
-the final check and rename. Use a workspace with exclusive write access when
-you need that guarantee.
+permissions, and content. It checks that newly created and temporary files
+still have their original identities before reporting success, renaming, or
+cleaning up. These checks cannot exclude external writers between a check
+and the corresponding filesystem operation. Use a workspace with exclusive
+write access when you need that guarantee.
 
 `os.Root` defines the confinement: production target operations use only
 `*os.Root` methods — never subprocesses, package-level target-path filesystem
