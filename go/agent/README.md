@@ -180,8 +180,8 @@ the run's accumulated `Usage`.
 
 ### Confined file access
 
-Built-in file tools (`ReadTool`, `GrepTool`) operate only through the
-caller-owned `*os.Root` set on an agent, so an agent can never touch paths
+Built-in file tools (`ReadTool`, `GrepTool`, `EditTool`) operate only through
+the caller-owned `*os.Root` set on an agent, so an agent can never touch paths
 outside the directory it is granted. The root is snapshotted into each run and
 is never captured by a tool at construction:
 
@@ -199,6 +199,7 @@ assistant := &agent.Agent{
 	Tools: []agent.Tool{
 		agent.ReadTool(),
 		agent.GrepTool(),
+		agent.EditTool(),
 	},
 }
 ```
@@ -209,11 +210,12 @@ without a root fails validation. Each tool uses the run's snapshotted root —
 never a path captured at construction.
 
 **Root-only policy.** There is no secret or Git filtering: `.env`, `.git`, and
-every other eligible in-root path are readable and searchable text. Both tools
-confine paths to the root: `..` traversal, absolute paths, and symlinks that
-escape the root fail, and errors never leak host filesystem paths. In-root
-symlink parents are allowed. Non-regular targets such as FIFOs are rejected,
-and only regular UTF-8 text without binary control bytes is accepted.
+every other eligible in-root path are readable, searchable, and mutable text.
+All three tools confine paths to the root: `..` traversal, absolute paths, and
+symlinks that escape the root fail; final symlink targets are rejected for
+mutations; and errors never leak host filesystem paths. In-root symlink
+parents are allowed. Non-regular targets such as FIFOs are rejected, and only
+regular UTF-8 text without binary control bytes is accepted.
 
 `ReadTool` ("read") takes a root-relative `filePath` and returns line-numbered
 UTF-8 text for a regular file (`1: ...`) or a sorted directory listing
@@ -244,6 +246,26 @@ The search stops at 100 matches. Encountering binary content or invalid UTF-8
 before that point fails the entire search and discards earlier matches. In a
 mixed directory, narrow `path` or use an `include` glob such as `*.go` to
 avoid binary files like `.git/index`.
+
+`EditTool` ("edit") updates or creates a UTF-8 text file using `filePath`
+(a canonical root-relative slash path limited to 4,096 bytes and 128
+components), `new`, and optional `old`. If supplied, `old` must be non-empty
+and match **exactly once** in an existing regular file. The final path
+component cannot be a symlink. The tool inserts `new` verbatim in place of
+`old`. Bytes outside the match stay unchanged, including the BOM and line
+endings. For example, replacing `b` with `b\nc` in `a\nb` produces `a\nb\nc`
+without a final newline.
+
+Omitting `old` creates a file exclusively and makes missing parent directories.
+Existing and resulting files must be non-binary UTF-8 text of at most 1 MiB.
+Edits are serialized per underlying root directory, including across distinct
+`*os.Root` handles. Updates use a same-directory temporary file and an atomic
+rename. They preserve ordinary permissions and strip setuid, setgid, and
+sticky bits. The tool rechecks the target’s identity, permissions, and content
+before renaming. It also verifies the identity of created and temporary files
+before reporting success, renaming, or cleaning up. External writers can still
+intervene between a check and the filesystem operation. Use a workspace with
+exclusive write access when you need that guarantee.
 
 `os.Root` defines the confinement: production target operations use only
 `*os.Root` methods — never subprocesses, package-level target-path filesystem
