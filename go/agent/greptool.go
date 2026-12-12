@@ -196,6 +196,9 @@ func estimateSyntaxCost(re *syntax.Regexp, limit int) (int, bool) {
 		cost := sub * factor
 		return cost, cost <= limit
 	default:
+		if limit < 1 {
+			return 0, false
+		}
 		cost := 1
 		for _, sub := range re.Sub {
 			sc, ok := estimateSyntaxCost(sub, limit-cost)
