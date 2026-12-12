@@ -249,24 +249,23 @@ avoid binary files like `.git/index`.
 
 `EditTool` ("edit") updates or creates a UTF-8 text file using `filePath`
 (a canonical root-relative slash path limited to 4,096 bytes and 128
-components), `new`, and optional `old`. When `old`
-is supplied, it must be non-empty and match **exactly once** in an existing
-regular, non-symlink file; `old` is replaced with `new`. When `old` is omitted,
-`EditTool` is create-only (`O_CREATE|O_EXCL`): it creates missing parent
-directories inside the root and writes `new`, failing if the target already
-exists so accidental clobbers cannot occur. Existing, created, and updated
-content are each bounded at 1 MiB and validated as non-binary UTF-8. Edits are
-serialized per underlying root directory (identified by inode, so distinct
-`*os.Root` handles over the same directory share one gate) and updates commit
-atomically via a same-directory temp file (`Chmod`, `Sync`, `Close`,
-`os.SameFile` identity revalidation, `Rename`), preserving BOM, line endings,
-trailing-newline state, and standard permission bits (stripping setuid, setgid,
-and sticky bits). Before renaming, the tool rechecks the target’s identity,
-permissions, and content. It checks that newly created and temporary files
-still have their original identities before reporting success, renaming, or
-cleaning up. These checks cannot exclude external writers between a check
-and the corresponding filesystem operation. Use a workspace with exclusive
-write access when you need that guarantee.
+components), `new`, and optional `old`. If supplied, `old` must be non-empty
+and match **exactly once** in an existing regular file. The final path
+component cannot be a symlink. The tool inserts `new` verbatim in place of
+`old`. Bytes outside the match stay unchanged, including the BOM and line
+endings. For example, replacing `b` with `b\nc` in `a\nb` produces `a\nb\nc`
+without a final newline.
+
+Omitting `old` creates a file exclusively and makes missing parent directories.
+Existing and resulting files must be non-binary UTF-8 text of at most 1 MiB.
+Edits are serialized per underlying root directory, including across distinct
+`*os.Root` handles. Updates use a same-directory temporary file and an atomic
+rename. They preserve ordinary permissions and strip setuid, setgid, and
+sticky bits. The tool rechecks the target’s identity, permissions, and content
+before renaming. It also verifies the identity of created and temporary files
+before reporting success, renaming, or cleaning up. External writers can still
+intervene between a check and the filesystem operation. Use a workspace with
+exclusive write access when you need that guarantee.
 
 `os.Root` defines the confinement: production target operations use only
 `*os.Root` methods — never subprocesses, package-level target-path filesystem

@@ -31,6 +31,32 @@ func TestEditTool(t *testing.T) {
 		return string(data)
 	}
 
+	t.Run("appends a separate line without adding a final newline", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "a.txt")
+		writeTestFile(t, p, "a\nb")
+		root := openTestRoot(t, dir)
+
+		_, err := invoke(t, root, `{"filePath":"a.txt","old":"b","new":"b\nc"}`)
+		require.NoError(t, err)
+		got, err := os.ReadFile(p)
+		require.NoError(t, err)
+		require.Equal(t, "a\nb\nc", string(got))
+	})
+
+	t.Run("inserts a line without shifting mixed line endings", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "a.txt")
+		writeTestFile(t, p, "a\r\nb\nc")
+		root := openTestRoot(t, dir)
+
+		_, err := invoke(t, root, `{"filePath":"a.txt","old":"a","new":"a\r\nextra"}`)
+		require.NoError(t, err)
+		got, err := os.ReadFile(p)
+		require.NoError(t, err)
+		require.Equal(t, "a\r\nextra\r\nb\nc", string(got))
+	})
+
 	t.Run("updates a single occurrence in an existing file", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, "a.txt"), "hello world\ngoodbye world\n")

@@ -39,11 +39,11 @@ const (
 // no root.
 //
 // When "old" is provided, EditTool replaces its exact single occurrence in an
-// existing regular, non-symlink UTF-8 text file with "new", preserving BOM,
-// line endings, trailing-newline state, and permission bits via an atomic temp
-// file rename. When "old" is omitted, EditTool is create-only: it creates
-// missing parent directories and writes "new" exclusively, failing if the
-// target already exists.
+// existing regular, non-symlink UTF-8 text file. The replacement is literal.
+// Bytes outside the match, including line endings, stay unchanged. An atomic
+// rename preserves ordinary permissions and strips special mode bits.
+// Omitting "old" creates a new file and any missing parent directories,
+// failing if the file already exists.
 func EditTool() Tool {
 	return Tool{
 		Name: editToolName,
